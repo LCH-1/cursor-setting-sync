@@ -176,6 +176,10 @@ import { StoreDbChatAdapter } from "../chat/storeDb";
 import { chatHeaderTitle, chatSnapshotTitle } from "../chat/title";
 import { prepareChatConflictResolution } from "../chat/conflictResolution";
 import {
+  prepareWorkspaceConflictResolution,
+  workspaceConflictResolutionIsCurrent,
+} from "../helper/workspaceConflictMerge";
+import {
   buildChatTipEnrichmentCandidateIndex,
   enrichCurrentChatTipsFromLiveDatabase,
   type ChatTipEnrichmentCandidate,
@@ -237,7 +241,7 @@ import {
   workspaceUriMatchesAny,
 } from "../chat/workspace";
 import { HelperLauncher } from "../helper/launcher";
-import { isLiveVerificationCandidate, MAX_LIVE_VERIFICATION_CHANGES } from "../helper/liveVerification";
+import { isLiveVerificationCandidate, MAX_LIVE_VERIFICATION_CHANGES, selectEquivalentLiveVerificationTip } from "../helper/liveVerification";
 import type {
   FinalizerReplaceOutcome,
   HelperSyncOptions,
@@ -5327,6 +5331,7 @@ export class SyncManager implements vscode.Disposable {
   }
 
   private async performSync(manual: boolean, scope: SyncScope): Promise<void> {
+    const startedAt = new Date().toISOString();
     const repository = this.repository;
     if (repository === null) {
       const unconfigured = this.configuration.repositoryPath === null;
@@ -5911,6 +5916,18 @@ export class SyncManager implements vscode.Disposable {
     }
     if (!failed) {
       await this.verifyPendingWhileRunning(repository, manual);
+      if (!this.disposed && this.repository === repository) {
+        this.status.log(`Synchronization cycle completed (${manual ? "manual" : "automatic"}/${scope}): ${JSON.stringify({
+          startedAt,
+          pending: repository.state.pendingDatabaseChanges.length,
+          conflicts: unresolvedConflicts(repository).length,
+          standingWarnings: this.warnings.standing().length,
+          enabled: this.configuration.enabled,
+          compatible: this.compatibility.compatible,
+          helperFailure: this.helperFailure !== null,
+          error: repository.state.lastError !== null,
+        })}`);
+      }
       // The offer can enter Restart to Apply, which queues another cycle. Do
       // not await it from the cycle that must return before that request can
       // start, or accepting the launch prompt self-deadlocks the queue.
@@ -5923,10 +5940,9 @@ export class SyncManager implements vscode.Disposable {
         !this.configuration.syncChat || (!manual && Date.now() - this.lastLiveVerificationAt < 60_000)) return;
     const candidates = repository.state.pendingDatabaseChanges.flatMap(pending => {
       const tips = repository.state.tips[pending.resourceId] ?? [];
-      const tip = tips[0];
-      return tips.length === 1 && tip !== undefined &&
-        tip.versionId === `${pending.eventHash}#${pending.changeIndex}` &&
-        isLiveVerificationCandidate(tip, repository.state.projections[pending.resourceId]) && this.resourceApplyBlockReason(tip) === null ? [{ ...tip, resourceId: pending.resourceId }] : [];
+      const tip = selectEquivalentLiveVerificationTip(repository.state, pending.resourceId, `${pending.eventHash}#${pending.changeIndex}`);
+      return tip !== null && isLiveVerificationCandidate(tip, repository.state.projections[pending.resourceId]) &&
+        tips.every(current => this.resourceApplyBlockReason(current) === null) ? [{ ...tip, resourceId: pending.resourceId }] : [];
     });
     if (candidates.length === 0) return;
     const offset = this.liveVerificationOffset % candidates.length;
@@ -7752,6 +7768,7 @@ export class SyncManager implements vscode.Disposable {
         }
         // Start the next interval only after this request settles. Slow cycles
         // therefore create a cooldown instead of a permanent timer backlog.
+        this.status.log(`Automatic polling synchronization requested (${entry.scope}).`);
         void this.cycles
           .requestPolling(entry.scope)
           .catch((error: unknown) => {
@@ -11105,6 +11122,19 @@ export async function autoMergeConflicts(
           offline: false, tipsAllowed: canMerge, onWarning,
         });
         if (snapshot !== null && await publishAutoMerge(repository, conflict, [snapshot], [], onWarning)) {
+          conflict.resolvedAt = new Date().toISOString();
+          mergedAny = true;
+        }
+        continue;
+      }
+      if (conflict.kind === "workspace-storage" &&
+        isWorkspaceDatabaseTipMetadata(currentTips[0]?.metadata) &&
+        currentTips.every(tip => tip.operation === "put")) {
+        const snapshot = await prepareWorkspaceConflictResolution(repository, conflict, {
+          tipsAllowed: canMerge, onWarning,
+        });
+        if (snapshot !== null && workspaceConflictResolutionIsCurrent(repository, snapshot, canMerge) &&
+          await publishAutoMerge(repository, conflict, [snapshot], [], onWarning)) {
           conflict.resolvedAt = new Date().toISOString();
           mergedAny = true;
         }

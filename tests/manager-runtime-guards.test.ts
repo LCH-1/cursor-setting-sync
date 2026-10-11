@@ -89,6 +89,7 @@ import type {
 import { ConflictController, type ConflictSelection } from "../src/ui/conflicts";
 import type { StatusController } from "../src/ui/status";
 import { shouldPublishSnapshot } from "../src/sync/versionPolicy";
+import { HELPER_WARNING_SOURCE, type StandingWarningRegistry } from "../src/sync/warningLog";
 import { decodeCursorDataSchema, encodeCursorDataSchema } from "../src/platform/cursorDataSchema";
 import { chatCompatibilityTargetFingerprint } from "../src/chat/dataCompatibility";
 import legacySchemas from "../src/platform/legacyCursorSchemas.json";
@@ -2098,6 +2099,110 @@ describe("background Git pull throttling", () => {
   });
 });
 
+describe("runtime synchronization completion evidence", () => {
+  it("reports both successful idle cycles while preserving the last activity timestamp", async () => {
+    const fixture = await createSyncHarness();
+    const runtime = runtimeCompletionInternals(fixture.manager);
+    const lastSyncAt = "2026-07-25T01:02:03.000Z";
+    fixture.repository.state.lastSyncAt = lastSyncAt;
+    await fixture.repository.saveState();
+    await fixture.repository.writeAck();
+    setRecentGitProbe(fixture, Date.now());
+
+    try {
+      await fixture.performSync(false, "all");
+      await fixture.performSync(false, "all");
+
+      const completed = runtimeCompletionRecords(runtime.status.log);
+      expect(completed).toHaveLength(2);
+      expect(fixture.repository.state.lastSyncAt).toBe(lastSyncAt);
+      for (const record of completed) {
+        const { startedAt, ...health } = record;
+        expect(health).toEqual({
+          pending: 0, conflicts: 0,
+          standingWarnings: 0, enabled: true, compatible: true,
+          helperFailure: false, error: false,
+        });
+        expect(typeof startedAt).toBe("string");
+        expect(Number.isFinite(Date.parse(startedAt))).toBe(true);
+        expect(Date.parse(startedAt)).toBeGreaterThan(Date.parse(lastSyncAt));
+      }
+    } finally {
+      await fixture.manager.shutdown();
+    }
+  });
+
+  it("never reports lock skips, failed cycles or an obsolete repository as completed", async () => {
+    const fixture = await createSyncHarness();
+    const runtime = runtimeCompletionInternals(fixture.manager);
+    const lock = await acquireFileLock(join(runtime.paths.extensionStorage, "sync.lock"));
+    expect(lock).not.toBeNull();
+    try {
+      await fixture.performSync(false, "all");
+      expect(runtime.status.log.mock.calls.some(([line]) => line.startsWith("Skipped sync:"))).toBe(true);
+      expect(runtimeCompletionRecords(runtime.status.log)).toEqual([]);
+    } finally {
+      await lock?.release();
+    }
+
+    const initialize = vi.spyOn(fixture.repository, "ensureInitialized")
+      .mockRejectedValueOnce(new Error("simulated repository read failure"));
+    try {
+      await fixture.performSync(false, "all");
+      expect(fixture.repository.state.lastError).toContain("simulated repository read failure");
+      expect(runtimeCompletionRecords(runtime.status.log)).toEqual([]);
+      initialize.mockRestore();
+      vi.spyOn(runtime, "verifyPendingWhileRunning").mockImplementation(async () => {
+        runtime.repository = null;
+      });
+      await fixture.performSync(false, "all");
+      expect(runtime.repository).toBeNull();
+      expect(runtimeCompletionRecords(runtime.status.log)).toEqual([]);
+    } finally {
+      initialize.mockRestore();
+      await fixture.manager.shutdown();
+    }
+  });
+
+  it("captures unsettled runtime state after live verification without claiming it is healthy", async () => {
+    const fixture = await createSyncHarness();
+    const runtime = runtimeCompletionInternals(fixture.manager);
+    vi.spyOn(runtime, "verifyPendingWhileRunning").mockImplementation(async () => {
+      fixture.repository.state.pendingDatabaseChanges.push({
+        resourceId: "chat/still-queued", kind: "chat", eventHash: "a".repeat(64), changeIndex: 0,
+      });
+      fixture.repository.state.conflicts.push({
+        conflictId: "unresolved-after-live-check", resourceId: "chat/still-conflicted", kind: "chat",
+        baseVersionId: null, tipVersionIds: [], createdAt: new Date().toISOString(),
+      });
+      runtime.warnings.observe({
+        sources: new Map([[HELPER_WARNING_SOURCE, ["workspace export remains incomplete"]]]), now: Date.now(),
+      });
+      runtime.configuration.enabled = false;
+      runtime.compatibility.compatible = false;
+      runtime.helperFailure = "private helper failure detail";
+      fixture.repository.state.lastError = "private database error detail";
+    });
+    try {
+      await fixture.performSync(false, "all");
+
+      const completed = runtimeCompletionRecords(runtime.status.log);
+      expect(completed).toHaveLength(1);
+      const { startedAt, ...health } = completed[0]!;
+      expect(Number.isFinite(Date.parse(startedAt))).toBe(true);
+      expect(health).toEqual({
+        pending: 1, conflicts: 1,
+        standingWarnings: 1, enabled: false, compatible: false,
+        helperFailure: true, error: true,
+      });
+      expect(runtime.status.log.mock.calls.map(([line]) => line).join("\n"))
+        .not.toMatch(/private helper failure detail|private database error detail/);
+    } finally {
+      await fixture.manager.shutdown();
+    }
+  });
+});
+
 describe("background Git commit gating", () => {
   it("reuses reconciliation and skips state persistence on a second idle poll", async () => {
     const fixture = await createSyncHarness(settingsAdapter("14"));
@@ -3069,6 +3174,36 @@ function workspaceMappingRepository(
       conflicts: [],
     },
   } as unknown as SyncRepository;
+}
+
+interface RuntimeCompletionRecord {
+  startedAt: string;
+  pending: number;
+  conflicts: number;
+  standingWarnings: number;
+  enabled: boolean;
+  compatible: boolean;
+  helperFailure: boolean;
+  error: boolean;
+}
+
+function runtimeCompletionInternals(manager: SyncManager) {
+  return manager as unknown as {
+    repository: SyncRepository | null;
+    paths: CursorPaths;
+    status: { log: ReturnType<typeof vi.fn<(message: string) => void>> };
+    warnings: StandingWarningRegistry;
+    configuration: { enabled: boolean };
+    compatibility: CompatibilityReport;
+    helperFailure: string | null;
+    verifyPendingWhileRunning(repository: SyncRepository, manual: boolean): Promise<void>;
+  };
+}
+
+function runtimeCompletionRecords(log: ReturnType<typeof vi.fn<(message: string) => void>>): RuntimeCompletionRecord[] {
+  const prefix = "Synchronization cycle completed (automatic/all): ";
+  return log.mock.calls.flatMap(([line]) => line.startsWith(prefix)
+    ? [JSON.parse(line.slice(prefix.length)) as RuntimeCompletionRecord] : []);
 }
 
 interface SyncHarness {

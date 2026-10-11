@@ -64,6 +64,7 @@ import {
 import {
   applyWorkspaceDatabaseSnapshot,
   parseWorkspaceDatabaseSnapshot,
+  serializeWorkspaceDatabaseSnapshot,
 } from "./workspaceDatabaseMerge";
 import { filterPortableWorkspaceRows } from "../resources/workspaceStatePolicy";
 
@@ -202,7 +203,7 @@ export async function applyNonGlobalChanges(
             { finalType: "file" },
           );
           await ensureExclusiveAccess();
-          await mergeWorkspaceStateDatabase(
+          const appliedHash = await mergeWorkspaceStateDatabase(
             request,
             target,
             mappedWorkspaceId,
@@ -213,6 +214,10 @@ export async function applyNonGlobalChanges(
             exemptBackupPaths,
             ensureExclusiveAccess,
           );
+          if (appliedHash !== change.semanticHash) {
+            retainedLocal.push(change.resourceId);
+            retainedLocalHashes[change.resourceId] = appliedHash;
+          }
         } else {
           // Plain files get the same re-check as every database branch: the
           // batch can run for minutes, and a notepads.json replaced under a
@@ -416,7 +421,7 @@ async function mergeWorkspaceStateDatabase(
   registerBackup: (backup: HelperBackup) => void,
   exemptBackupPaths: () => readonly string[] = () => [],
   beforeDestructiveWrite: () => Promise<void> = async () => {},
-): Promise<void> {
+): Promise<string> {
   const workspaceWorkLimit = auxiliaryResourceLimit(
     request.syncOptions.maxPayloadBytes,
   );
@@ -444,7 +449,7 @@ async function mergeWorkspaceStateDatabase(
     backupRoot,
     `workspace-${targetWorkspaceId}-${request.requestId}-${sha256(resourceId).slice(0, 12)}.vscdb`,
   );
-  await applyWorkspaceDatabaseSnapshot({
+  const result = await applyWorkspaceDatabaseSnapshot({
     targetPath: target,
     backupPath,
     targetWorkspaceId,
@@ -458,8 +463,17 @@ async function mergeWorkspaceStateDatabase(
         registerBackup({ backupPath, contract: "workspace", targetPath: target });
       },
       beforeDestructiveWrite,
+      postWriteSnapshotHash: (snapshot) => sha256(
+        serializeWorkspaceDatabaseSnapshot(filterPortableWorkspaceRows(snapshot), {
+          maxPlainBytes: workspaceWorkLimit,
+        }),
+      ),
     },
   });
+  if (result.appliedSnapshotHash === undefined) {
+    throw new Error("Workspace database apply did not verify its written snapshot hash.");
+  }
+  return result.appliedSnapshotHash;
 }
 
 async function applyStoreSnapshot(

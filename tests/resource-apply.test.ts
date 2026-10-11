@@ -1,10 +1,11 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import * as sqlite from "node:sqlite";
 import type { CursorPaths } from "../src/platform/paths";
-import type { JsonValue } from "../src/types";
+import type { JsonValue, LocalProjection, ResourceSnapshot } from "../src/types";
+import type { SyncRepository } from "../src/protocol/repository";
 import type { PreparedHelperChange } from "../src/helper/database";
 import type { HelperBackup, HelperRequest } from "../src/helper/types";
 import { backupDatabase } from "../src/platform/sqlite";
@@ -18,8 +19,14 @@ import {
   captureWorkspaceDatabaseSnapshot,
   serializeWorkspaceDatabaseSnapshot,
 } from "../src/helper/workspaceDatabaseMerge";
-import { workspaceStorageResourceId } from "../src/resources/workspaceStorage";
+import { WorkspaceStorageAdapter, workspaceStorageResourceId } from "../src/resources/workspaceStorage";
 import { createExtensionIgnoreMatcher, ExtensionsAdapter } from "../src/resources/extensions";
+import { filterPortableWorkspaceRows } from "../src/resources/workspaceStatePolicy";
+import { EMPTY_IGNORE_MATCHER } from "../src/resources/ignorePatterns";
+import { shouldPublishSnapshot } from "../src/sync/versionPolicy";
+import { markAppliedProjections } from "../src/helper/main";
+
+vi.mock("vscode", () => ({ window: {}, extensions: { all: [] } }));
 
 const temporaryRoots: string[] = [];
 const { DatabaseSync } = sqlite;
@@ -445,6 +452,149 @@ describeWithBackup("extension enablement over a NULL disabled list", () => {
 });
 
 describeWithBackup("non-global resource apply with backups", () => {
+  it("acknowledges the mapped workspace overlay across rescans while preserving new local changes", async () => {
+    const fixture = await createMappedWorkspaceFixture();
+    const target = new DatabaseSync(fixture.targetPath);
+    target.prepare("INSERT INTO ItemTable(key,value) VALUES (?,?)").run("workbench.layout", "local-layout");
+    target.prepare("INSERT INTO cursorDiskKV(key,value) VALUES (?,?)").run("local-only", "local-body");
+    addComposerHeaders(target, "workspace-b", "local-header", "explorer");
+    target.close();
+    const prepared = await workspaceDatabaseChange(fixture, "workspace-a", "notepadData");
+    const sourcePath = join(fixture.paths.extensionStorage, "incoming-workspace-a.vscdb");
+    const source = new DatabaseSync(sourcePath);
+    source.prepare("INSERT INTO ItemTable(key,value) VALUES (?,?)").run("workbench.layout", "remote-layout");
+    addComposerHeaders(source, "workspace-a", "remote-header");
+    source.close();
+    prepared.content = serializeWorkspaceDatabaseSnapshot(captureWorkspaceDatabaseSnapshot(sourcePath, {
+      workspaceId: "workspace-a", includeComposerHeaders: true,
+    }).snapshot);
+    prepared.change.semanticHash = sha256(prepared.content);
+
+    const result = await applyNonGlobalChanges(fixture.request, [prepared]);
+    expect(result.applied).toEqual([prepared.change.resourceId]);
+    expect(result.failures).toEqual([]);
+    const first = await scanAppliedWorkspace(fixture, {});
+    expect(first.semanticHash).not.toBe(prepared.change.semanticHash);
+    expect(result.retainedLocalHashes[prepared.change.resourceId]).toBe(first.semanticHash);
+    expect(readItemTableValue(fixture.targetPath, "workbench.layout")).toBe("local-layout");
+    const preserved = new DatabaseSync(fixture.targetPath, { readOnly: true });
+    try {
+      expect(preserved.prepare("SELECT workspaceId,value,subagentTypeName FROM composerHeaders").get())
+        .toEqual({ workspaceId: "workspace-b", value: "remote-header", subagentTypeName: "explorer" });
+      expect(preserved.prepare("SELECT value FROM cursorDiskKV WHERE key='local-only'").get()?.value).toBe("local-body");
+    } finally {
+      preserved.close();
+    }
+    const repository = { state: { projections: {}, pendingDatabaseChanges: [] } } as unknown as SyncRepository;
+    markAppliedProjections(repository, [prepared.change], result.applied, new Set());
+    expect(shouldPublishSnapshot(repository.state.projections[first.resourceId], first, [])).toBe(true);
+    markAppliedProjections(repository, [prepared.change], result.applied,
+      new Set(result.retainedLocal), result.retainedLocalHashes);
+    expect(shouldPublishSnapshot(repository.state.projections[first.resourceId], first, [])).toBe(false);
+    const restartedProjections = JSON.parse(JSON.stringify(repository.state.projections)) as Record<string, LocalProjection>;
+    const restarted = await scanAppliedWorkspace(fixture, restartedProjections);
+    expect(shouldPublishSnapshot(restartedProjections[first.resourceId], restarted, [])).toBe(false);
+
+    const edited = new DatabaseSync(fixture.targetPath);
+    edited.prepare("UPDATE ItemTable SET value=? WHERE key='workbench.layout'").run("new-local-layout");
+    edited.close();
+    const layoutOnly = await scanAppliedWorkspace(fixture, restartedProjections);
+    expect(layoutOnly.semanticHash).toBe(first.semanticHash);
+    expect(shouldPublishSnapshot(restartedProjections[first.resourceId], layoutOnly, [])).toBe(false);
+    const authored = new DatabaseSync(fixture.targetPath);
+    authored.prepare("UPDATE cursorDiskKV SET value=? WHERE key='local-only'").run("new-local-body");
+    authored.close();
+    const nextLocal = await scanAppliedWorkspace(fixture, restartedProjections);
+    expect(nextLocal.semanticHash).not.toBe(first.semanticHash);
+    expect(shouldPublishSnapshot(restartedProjections[first.resourceId], nextLocal, [])).toBe(true);
+  });
+
+  it.each([
+    { name: "matching old eight columns", targetColumn: undefined, sourceColumn: undefined, sourceHeaders: true },
+    { name: "old eight columns preserving a local optional value", targetColumn: "explorer", sourceColumn: undefined, sourceHeaders: true },
+    { name: "a non-null optional value", targetColumn: "before-type", sourceColumn: "explorer", sourceHeaders: true },
+    { name: "an explicit optional null clear", targetColumn: "explorer", sourceColumn: null, sourceHeaders: true },
+    { name: "null optional data on an old target schema", targetColumn: undefined, sourceColumn: null, sourceHeaders: true },
+    { name: "an old snapshot with no composer table", targetColumn: "explorer", sourceColumn: undefined, sourceHeaders: false },
+  ])("keeps $name acknowledged after a repeated apply and fresh scan", async ({ targetColumn, sourceColumn, sourceHeaders }) => {
+    const fixture = await createMappedWorkspaceFixture();
+    const target = new DatabaseSync(fixture.targetPath);
+    addComposerHeaders(target, "workspace-b", "before-header", targetColumn);
+    target.close();
+    const prepared = await workspaceDatabaseChange(fixture, "workspace-a", "notepadData");
+    const sourcePath = join(fixture.paths.extensionStorage, "incoming-workspace-a.vscdb");
+    if (sourceHeaders) {
+      const source = new DatabaseSync(sourcePath);
+      addComposerHeaders(source, "workspace-a", "remote-header", sourceColumn);
+      source.close();
+    }
+    prepared.content = serializeWorkspaceDatabaseSnapshot(filterPortableWorkspaceRows(
+      captureWorkspaceDatabaseSnapshot(sourcePath, {
+        workspaceId: "workspace-a", includeComposerHeaders: true,
+      }).snapshot,
+    ));
+    prepared.change.semanticHash = sha256(prepared.content);
+    const repository = { state: { projections: {}, pendingDatabaseChanges: [] } } as unknown as SyncRepository;
+    for (const requestId of ["00000000-0000-4000-8000-000000000031", "00000000-0000-4000-8000-000000000032"]) {
+      fixture.request.requestId = requestId;
+      const result = await applyNonGlobalChanges(fixture.request, [prepared]);
+      expect(result.applied).toEqual([prepared.change.resourceId]);
+      expect(result.failures).toEqual([]);
+      const captured = await scanAppliedWorkspace(fixture, {});
+      const differs = captured.semanticHash !== prepared.change.semanticHash;
+      expect(result.retainedLocal).toEqual(differs ? [prepared.change.resourceId] : []);
+      expect(result.retainedLocalHashes[prepared.change.resourceId]).toBe(differs ? captured.semanticHash : undefined);
+      markAppliedProjections(repository, [prepared.change], result.applied,
+        new Set(result.retainedLocal), result.retainedLocalHashes);
+      const projections = JSON.parse(JSON.stringify(repository.state.projections)) as Record<string, LocalProjection>;
+      const fresh = await scanAppliedWorkspace(fixture, projections);
+      expect(shouldPublishSnapshot(projections[fresh.resourceId], fresh, [])).toBe(false);
+    }
+    if (sourceHeaders) {
+      const actual = new DatabaseSync(fixture.targetPath, { readOnly: true });
+      try {
+        const row = actual.prepare("SELECT * FROM composerHeaders").get()!;
+        expect(row.workspaceId).toBe("workspace-b");
+        expect(row.value).toBe("remote-header");
+        if (targetColumn !== undefined) {
+          expect(row.subagentTypeName).toBe(sourceColumn === undefined ? targetColumn : sourceColumn);
+        } else {
+          expect(row).not.toHaveProperty("subagentTypeName");
+        }
+      } finally {
+        actual.close();
+      }
+    }
+  });
+
+  it("rejects incompatible optional data without acknowledging or changing the target", async () => {
+    const fixture = await createMappedWorkspaceFixture();
+    const target = new DatabaseSync(fixture.targetPath);
+    addComposerHeaders(target, "workspace-b", "before-header");
+    target.close();
+    const prepared = await workspaceDatabaseChange(fixture, "workspace-a", "notepadData");
+    const sourcePath = join(fixture.paths.extensionStorage, "incoming-workspace-a.vscdb");
+    const source = new DatabaseSync(sourcePath);
+    addComposerHeaders(source, "workspace-a", "remote-header", "explorer");
+    source.close();
+    prepared.content = serializeWorkspaceDatabaseSnapshot(captureWorkspaceDatabaseSnapshot(sourcePath, {
+      workspaceId: "workspace-a", includeComposerHeaders: true,
+    }).snapshot);
+    prepared.change.semanticHash = sha256(prepared.content);
+    const result = await applyNonGlobalChanges(fixture.request, [prepared]);
+    expect(result.applied).toEqual([]);
+    expect(result.failures).toHaveLength(1);
+    expect(result.retainedLocalHashes).toEqual({});
+    expect(result.backups).toEqual([]);
+    expect(readItemTableValue(fixture.targetPath, "notepadData")).toBe("before");
+    const actual = new DatabaseSync(fixture.targetPath, { readOnly: true });
+    try {
+      expect(actual.prepare("SELECT value FROM composerHeaders").get()?.value).toBe("before-header");
+    } finally {
+      actual.close();
+    }
+  });
+
   it("records the union hash when a store apply retains local-only rows", async () => {
     const fixture = await createFixture();
     const storeRelativePath = "chats/session-a/store.db";
@@ -713,6 +863,43 @@ async function workspaceDatabaseChange(
     },
     content,
   };
+}
+
+async function createMappedWorkspaceFixture() {
+  const fixture = await createFixture();
+  fixture.request.workspaceMappings = { "workspace-a": "workspace-b" };
+  const targetPath = join(fixture.paths.workspaceStorageRoot, "workspace-b", "state.vscdb");
+  await createWorkspaceDatabase(targetPath, "notepadData", "before");
+  await writeFile(join(dirname(targetPath), "workspace.json"), JSON.stringify({ folder: "file:///C:/projects/local" }));
+  return { ...fixture, targetPath };
+}
+
+function addComposerHeaders(database: sqlite.DatabaseSync, workspaceId: string, value: string, subagentTypeName?: string | null): void {
+  database.exec(`CREATE TABLE composerHeaders (
+    composerId TEXT PRIMARY KEY, workspaceId TEXT, createdAt INTEGER,
+    lastUpdatedAt INTEGER, isArchived INTEGER, isSubagent INTEGER,
+    recency INTEGER, checkpointAt INTEGER, value TEXT
+  )`);
+  database.prepare("INSERT INTO composerHeaders VALUES (?,?,?,?,?,?,?,?,?)")
+    .run("shared", workspaceId, 1, 2, 0, 1, 3, 4, value);
+  if (subagentTypeName !== undefined) {
+    database.exec("ALTER TABLE composerHeaders ADD COLUMN subagentTypeName TEXT");
+    database.prepare("UPDATE composerHeaders SET subagentTypeName=?").run(subagentTypeName);
+  }
+}
+
+async function scanAppliedWorkspace(
+  fixture: { request: HelperRequest; paths: CursorPaths },
+  projections: Record<string, LocalProjection>,
+): Promise<ResourceSnapshot> {
+  const resourceId = workspaceStorageResourceId("workspace-a/state.vscdb");
+  const scanned = await new WorkspaceStorageAdapter(
+    fixture.paths, fixture.request.workspaceMappings, fixture.request.syncOptions.maxPayloadBytes,
+    EMPTY_IGNORE_MATCHER, false, { forceVerificationResourceIds: new Set([resourceId]) },
+  ).scan(projections);
+  expect(scanned.warnings).toEqual([]);
+  expect(scanned.snapshots).toHaveLength(1);
+  return scanned.snapshots[0]!;
 }
 
 async function createStoreDatabase(

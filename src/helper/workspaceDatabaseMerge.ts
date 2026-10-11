@@ -180,6 +180,7 @@ export interface ApplyWorkspaceDatabaseOptions {
     afterBackupValidated?: () => Promise<void>;
     /** Re-checks external write authority immediately before the transaction. */
     beforeDestructiveWrite?: () => Promise<void>;
+    postWriteSnapshotHash?: (snapshot: WorkspaceDatabaseSnapshot) => string;
   };
 }
 
@@ -190,6 +191,7 @@ export interface ApplyWorkspaceDatabaseResult {
   deleted: number;
   unchanged: number;
   warnings: string[];
+  appliedSnapshotHash?: string;
 }
 
 export class WorkspaceDatabaseMergeConflictError extends Error {
@@ -560,7 +562,8 @@ export async function applyWorkspaceDatabaseSnapshot(
 
   const preflightSchemas = new Map<KnownTableName, TableSchema>();
   const includeComposerHeaders =
-    tableByName(incoming, "composerHeaders") !== undefined;
+    tableByName(incoming, "composerHeaders") !== undefined ||
+    options.hooks?.postWriteSnapshotHash !== undefined;
   const preflightDatabase = openDatabase(options.targetPath, { readOnly: true });
   let preflight: CaptureWorkspaceDatabaseResult;
   let preflightTransactionOpen = false;
@@ -682,6 +685,22 @@ export async function applyWorkspaceDatabaseSnapshot(
     executeOperations(database, plan.operations, transactionSchemas);
     assertForeignKeys(database);
     assertCheck(database, "integrity_check");
+    let appliedSnapshotHash: string | undefined;
+    if (options.hooks?.postWriteSnapshotHash !== undefined) {
+      const applied = captureFromOpenDatabase(
+        database,
+        incoming.workspaceId,
+        options.targetWorkspaceId,
+        limits,
+        "source",
+        undefined,
+        true,
+      );
+      appliedSnapshotHash = options.hooks.postWriteSnapshotHash(applied.snapshot);
+      if (!/^[a-f0-9]{64}$/.test(appliedSnapshotHash)) {
+        throw new Error("Workspace database post-write snapshot hash is invalid.");
+      }
+    }
     database.exec("COMMIT");
     transactionOpen = false;
     const checkpointWarning = passiveCheckpointWarning(database);
@@ -696,6 +715,7 @@ export async function applyWorkspaceDatabaseSnapshot(
         ...preflight.warnings,
         ...(checkpointWarning === null ? [] : [checkpointWarning]),
       ],
+      ...(appliedSnapshotHash === undefined ? {} : { appliedSnapshotHash }),
     };
   } catch (error) {
     if (transactionOpen) {

@@ -73,6 +73,7 @@ import { verifyPortableChatContinuationClosure } from "../chat/continuationClosu
 import { buildChatTipEnrichmentCandidateIndex } from "../chat/enrichment";
 import { migrateOfflineChatTips, helperAcceptsChatProducer } from "./chatMigration";
 import { mergeOfflineChatConflicts } from "./chatConflictMerge";
+import { mergeOfflineWorkspaceConflicts } from "./workspaceConflictOffline";
 import { maintainCompressedBackups, resolveBackupSource } from "./compressedBackups";
 import { verifyLiveQueuedChats } from "./liveVerification";
 import { ChatTranscriptsAdapter } from "../chat/transcripts";
@@ -103,7 +104,8 @@ import {
   ExtensionsAdapter,
   createExtensionIgnoreMatcher,
 } from "../resources/extensions";
-import { WorkspaceStorageAdapter } from "../resources/workspaceStorage";
+import { isWorkspaceStateDatabasePath, WorkspaceStorageAdapter, workspaceStorageResourceId } from "../resources/workspaceStorage";
+import { parseWorkspaceDatabaseSnapshot } from "./workspaceDatabaseMerge";
 import { createIgnoreMatcher } from "../resources/ignorePatterns";
 import {
   disposeResourceAdapters,
@@ -462,8 +464,11 @@ async function executeRequest(
     );
   }
 
+  const explicitApplyFallbackAllowed = request.mode === "apply-and-restart" &&
+    repository.state.pendingDatabaseChanges.length === 0;
   let exported = await exportFinalChanges(request, repository, heartbeat);
   exported = await settleOfflineChatChanges(request, repository, exported, ensureExclusiveAccess, heartbeat);
+  exported = await settleOfflineWorkspaceChanges(request, repository, exported, ensureExclusiveAccess, heartbeat);
   // Everything that means a resource did NOT reach the repository: a git
   // transport failure, an adapter that threw during the shutdown scan, or a
   // snapshot dropped for exceeding the payload limit. These are reported apart
@@ -519,6 +524,7 @@ async function executeRequest(
   );
   const applied = collected.applied;
   const skipped = collected.skipped;
+  const appliedVersionIds = new Set<string>();
   const globalSession: GlobalDatabaseApplySession = {
     verifiedBackupPath: null,
   };
@@ -537,6 +543,13 @@ async function executeRequest(
       ensureDrainAccess,
       priorBackupPaths,
     );
+    const appliedResources = new Set(page.applied);
+    for (const change of requestedChanges) {
+      if (appliedResources.has(change.resourceId) &&
+        isEligible(change, reconcileResult.projections, repository.state.conflicts)) {
+        appliedVersionIds.add(helperChangeVersionId(change));
+      }
+    }
     applied.push(...page.applied);
     skipped.push(...page.skipped);
     warnings.push(...page.warnings);
@@ -547,27 +560,26 @@ async function executeRequest(
   };
 
   if (drainsApplyQueue) {
-    const durableQueuePresent =
-      shutdownApplyCandidates(repository, reconcileResult.projections).length >
-      0;
     let explicitFallbackUsed = false;
     const drain = await drainBoundedApplyPages(
       (stalledVersionIds) => {
-        if (durableQueuePresent) {
-          return shutdownApplyBatch(
-            repository,
-            reconcileResult.projections,
-            stalledVersionIds,
-          );
+        const durablePage = shutdownApplyBatch(
+          repository,
+          reconcileResult.projections,
+          stalledVersionIds,
+        );
+        if (durablePage.length > 0) {
+          return durablePage;
         }
-        if (explicitFallbackUsed) {
+        if (!explicitApplyFallbackAllowed || explicitFallbackUsed) {
           return [];
         }
         explicitFallbackUsed = true;
         return boundedHelperTargetPage(
           request.changes.filter(
             (change) =>
-              !stalledVersionIds.has(helperChangeVersionId(change)),
+              !stalledVersionIds.has(helperChangeVersionId(change)) &&
+              !appliedVersionIds.has(helperChangeVersionId(change)),
           ),
         );
       },
@@ -711,6 +723,36 @@ async function settleOfflineChatChanges(
     shutdownApplyCandidates(repository, reconciled.projections).some(change =>
       change.kind === "chat" && !verified.has(helperChangeVersionId(change)))) {
     exported.notices.push("Some chat updates still need merge or final verification. They remain queued for the next shutdown apply.");
+  }
+  return exported;
+}
+
+async function settleOfflineWorkspaceChanges(
+  request: HelperRequest,
+  repository: SyncRepository,
+  exported: FinalExportOutcome,
+  ensureExclusiveAccess: () => Promise<void>,
+  heartbeat: () => void,
+): Promise<FinalExportOutcome> {
+  if (!request.syncOptions.syncWorkspaceStorage) {
+    return exported;
+  }
+  for (let round = 0; round < 2; round += 1) {
+    const merged = await mergeOfflineWorkspaceConflicts(repository, request, exported, ensureExclusiveAccess, heartbeat);
+    exported.warnings.push(...merged.warnings);
+    if (merged.published === 0) {
+      return exported;
+    }
+    await ensureExclusiveAccess();
+    heartbeat();
+    const workspaces = await exportFinalChanges(request, repository, heartbeat, "workspace-storage");
+    exported = {
+      warnings: [...exported.warnings, ...workspaces.warnings],
+      notices: [...exported.notices, ...workspaces.notices],
+      protectedLocalResourceIds: [...new Set([...exported.protectedLocalResourceIds, ...workspaces.protectedLocalResourceIds])],
+      incompleteKinds: [...new Set([...exported.incompleteKinds, ...workspaces.incompleteKinds])],
+      verifiedApplyVersionIds: [...new Set([...exported.verifiedApplyVersionIds, ...workspaces.verifiedApplyVersionIds])],
+    };
   }
   return exported;
 }
@@ -1019,7 +1061,7 @@ async function exportFinalChanges(
   request: HelperRequest,
   repository: SyncRepository,
   heartbeat: () => void = () => {},
-  chatOnly = false,
+  scope: boolean | "workspace-storage" = false,
 ): Promise<FinalExportOutcome> {
   const reconciler = new EventReconciler();
   const checkpoint = await absorbedCheckpointManifest(repository);
@@ -1028,7 +1070,7 @@ async function exportFinalChanges(
     repository.state,
     checkpoint,
   );
-  if (request.syncOptions.syncChat) {
+  if (request.syncOptions.syncChat && scope !== "workspace-storage") {
     refreshShutdownChatCompatibility(repository, request);
     refreshShutdownChatPending(repository, preResult.projections);
   }
@@ -1036,7 +1078,7 @@ async function exportFinalChanges(
     request,
     repository,
     preResult.projections,
-  ).filter((change) => !chatOnly || change.kind === "chat");
+  ).filter((change) => scope === false || change.kind === (scope === true ? "chat" : scope));
   const conflictedResources = new Set(
     repository.state.conflicts
       .filter((conflict) => conflict.resolvedAt === undefined)
@@ -1046,12 +1088,12 @@ async function exportFinalChanges(
     repository,
     new Set([
       ...conflictedResources,
-      ...targetChanges.filter((change) => change.kind === "chat").map((change) => change.resourceId),
+      ...targetChanges.filter((change) => change.kind === "chat" || change.kind === "workspace-storage").map((change) => change.resourceId),
       ...preResult.projections.filter(({ resourceId, tip }) =>
-        tip.kind === "chat" && tip.semanticHash === repository.state.projections[resourceId]?.semanticHash &&
+        (tip.kind === "chat" || tip.kind === "workspace-storage") && tip.semanticHash === repository.state.projections[resourceId]?.semanticHash &&
         tip.versionId !== repository.state.projections[resourceId]?.versionId,
       ).map(({ resourceId }) => resourceId),
-    ]),
+    ].filter(resourceId => scope === false || repository.state.projections[resourceId]?.kind === (scope === true ? "chat" : scope))),
   );
   const protectedSyntheticResources = new Set(
     targetChanges
@@ -1086,6 +1128,11 @@ async function exportFinalChanges(
   const forceTargetVerificationResourceIds = new Set(
     targetChanges.map((change) => change.resourceId),
   );
+  for (const conflict of repository.state.conflicts) {
+    if (conflict.kind === "workspace-storage" && conflict.resolvedAt === undefined) {
+      forceTargetVerificationResourceIds.add(conflict.resourceId);
+    }
+  }
   const workspaceMappings = await resolveWorkspaceStorageMappings(
     request,
     targetChanges,
@@ -1181,7 +1228,8 @@ async function exportFinalChanges(
   const incompleteKinds = new Set<ResourceKind>();
   const publishedEventHashes = new Set<string>();
   for (const adapter of adapters) {
-    if (chatOnly && adapter !== stateChatAdapter) {
+    if ((scope === true && adapter !== stateChatAdapter) ||
+      (scope === "workspace-storage" && !adapter.kinds.includes("workspace-storage"))) {
       continue;
     }
     adapter.setMaxPayloadBytes?.(request.syncOptions.maxPayloadBytes);
@@ -1279,6 +1327,7 @@ async function exportFinalChanges(
         publishable.deletions,
         { acknowledgeLocalChats: true },
       )) {
+        await acknowledgePublishedLocalWorkspaces(repository, eventHash, publishable.snapshots);
         publishedEventHashes.add(eventHash);
       }
       const status = adapter.scanStatus?.();
@@ -1392,6 +1441,7 @@ async function exportFinalChanges(
     publishable.deletions,
     { acknowledgeLocalChats: true },
   )) {
+    await acknowledgePublishedLocalWorkspaces(repository, eventHash, publishable.snapshots);
     publishedEventHashes.add(eventHash);
   }
   const result = reconciler.reconcile(
@@ -1469,6 +1519,46 @@ async function exportFinalChanges(
   }
 }
 
+async function acknowledgePublishedLocalWorkspaces(
+  repository: SyncRepository,
+  eventHash: string,
+  snapshots: readonly ResourceSnapshot[],
+): Promise<void> {
+  const local = snapshots.filter(snapshot => snapshot.kind === "workspace-storage" &&
+    snapshot.metadata !== undefined && snapshot.metadata.syncOrigin === undefined && typeof snapshot.metadata.relativePath === "string" &&
+    isWorkspaceStateDatabasePath(snapshot.metadata.relativePath));
+  if (local.length === 0) {
+    return;
+  }
+  const event = (await repository.listEvents()).find(candidate => candidate.eventHash === eventHash);
+  if (event === undefined || event.stored.header.deviceId !== repository.state.device.deviceId) {
+    throw new Error("The local workspace publication could not be authenticated for acknowledgement.");
+  }
+  const versions = new Map(event.manifest.changes.map((change, index) => [change.resourceId, { change, index }]));
+  for (const snapshot of local) {
+    const committed = versions.get(snapshot.resourceId);
+    if (committed === undefined) {
+      continue;
+    }
+    const change = committed.change;
+    const path = snapshot.metadata!.relativePath as string;
+    const parsed = parseWorkspaceDatabaseSnapshot(snapshot.content, { maxPlainBytes: repository.maxPayloadBytes });
+    if (change.kind !== "workspace-storage" || change.operation !== "put" ||
+      change.semanticHash !== snapshot.semanticHash || sha256(snapshot.content) !== change.semanticHash ||
+      change.payload?.plainBytes !== snapshot.content.byteLength ||
+      change.metadata?.relativePath !== path || change.metadata.workspaceId !== parsed.workspaceId ||
+      workspaceStorageResourceId(path) !== snapshot.resourceId || path.split("/")[0] !== parsed.workspaceId) {
+      throw new Error("The acknowledged local workspace does not match its authenticated payload.");
+    }
+    repository.state.projections[snapshot.resourceId] = {
+      ...provisionalLocalProjection(snapshot, undefined),
+      versionId: `${eventHash}#${committed.index}`,
+      payloadObjectId: change.payload.objectId,
+    };
+  }
+  await repository.saveState();
+}
+
 function helperChangeVersionId(change: HelperChange): string {
   return `${change.eventHash}#${change.changeIndex}`;
 }
@@ -1480,7 +1570,7 @@ async function repairUnpublishedConflictObservations(
   const unverifiable = new Set<string>();
   for (const resourceId of resources) {
     const projection = repository.state.projections[resourceId];
-    if (projection?.kind !== "chat") {
+    if (projection?.kind !== "chat" && projection?.kind !== "workspace-storage") {
       continue;
     }
     if (projection.versionId === null) {
@@ -1489,7 +1579,7 @@ async function repairUnpublishedConflictObservations(
     }
     const authenticated = await repository.readVersionMetadata(projection.versionId).catch(() => null);
     if (authenticated === null || authenticated.change.resourceId !== resourceId ||
-      authenticated.change.kind !== "chat" || authenticated.change.operation !== "put") {
+      authenticated.change.kind !== projection.kind || authenticated.change.operation !== "put") {
       unverifiable.add(resourceId);
       continue;
     }
@@ -1526,7 +1616,8 @@ function prepareFinalExportScanChanges(
 ): { snapshots: ResourceSnapshot[]; deletions: ResourceDeletion[] } {
   const snapshots = result.snapshots
     .filter((snapshot) => {
-      if (conflictedResources.has(snapshot.resourceId) && snapshot.kind !== "chat") {
+      if (conflictedResources.has(snapshot.resourceId) && snapshot.kind !== "chat" &&
+        !(snapshot.kind === "workspace-storage" && typeof snapshot.metadata?.relativePath === "string" && isWorkspaceStateDatabasePath(snapshot.metadata.relativePath))) {
         return false;
       }
       const projection = known[snapshot.resourceId];
@@ -1598,7 +1689,7 @@ function finalExportSnapshotParents(
   const parents = new Set(parentsForLocalChange(
     repository.state.projections[snapshot.resourceId], tips,
   ));
-  if (snapshot.kind === "chat" && conflictedResources.has(snapshot.resourceId)) {
+  if ((snapshot.kind === "chat" || snapshot.kind === "workspace-storage") && conflictedResources.has(snapshot.resourceId)) {
     // Final shutdown edits must advance only this device's branch before a
     // merge sees it; consuming the peer tips here would resolve unseen edits.
     for (const tip of tips) {
@@ -1656,11 +1747,13 @@ function provisionalLocalProjection(
   change: ResourceSnapshot | ResourceDeletion,
   previous: LocalProjection | undefined,
 ): LocalProjection {
+  const retainedObservation = previous !== undefined && previous.retainedLocalHash === change.semanticHash;
   return {
     resourceId: change.resourceId,
     kind: change.kind,
-    semanticHash: change.semanticHash,
+    semanticHash: retainedObservation ? previous.semanticHash : change.semanticHash,
     versionId: previous?.versionId ?? null,
+    ...(retainedObservation ? { retainedLocalHash: change.semanticHash } : {}),
     ...(previous?.payloadObjectId === undefined
       ? {}
       : { payloadObjectId: previous.payloadObjectId }),
@@ -2400,6 +2493,7 @@ export const __testing = Object.freeze({
   shutdownApplyCandidates,
   shutdownApplyBatch,
   settleOfflineChatChanges,
+  settleOfflineWorkspaceChanges,
 });
 
 export function markAppliedProjections(

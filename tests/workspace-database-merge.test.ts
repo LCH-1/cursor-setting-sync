@@ -859,6 +859,73 @@ describeWithBackup("workspace database query apply", () => {
     expect(readValue(fixture.backupPath, "referenced")?.value).toBe("before");
   });
 
+  it("hashes the complete mapped post-write snapshot before commit", async () => {
+    const fixture = await applyFixture({ composerHeaders: true, subagentTypeName: true });
+    insertText(fixture.database, "shared", "before");
+    insertHeader(fixture.database, "local-header", "local-header-value");
+    fixture.database.prepare("UPDATE composerHeaders SET workspaceId=?,subagentTypeName=?")
+      .run("workspace-b", "explorer");
+    fixture.database.close();
+    let captured: WorkspaceDatabaseSnapshot | undefined;
+    const result = await applyWorkspaceDatabaseSnapshot({
+      targetPath: fixture.targetPath, backupPath: fixture.backupPath,
+      targetWorkspaceId: "workspace-b",
+      incoming: makeSnapshot("workspace-a", { ItemTable: { shared: text("after") } }),
+      hooks: {
+        postWriteSnapshotHash: (snapshot) => {
+          captured = snapshot;
+          expect(readValue(fixture.targetPath, "shared")?.value).toBe("before");
+          return workspaceDatabaseSnapshotHash(snapshot);
+        },
+      },
+    });
+    expect(snapshotValue(captured, "ItemTable", "shared")).toEqual(text("after"));
+    expect(snapshotValue(captured, "composerHeaders", "local-header", 0)).toEqual(text("workspace-a"));
+    expect(snapshotValue(captured, "composerHeaders", "local-header", 8)).toEqual(text("explorer"));
+    const actual = captureWorkspaceDatabaseSnapshot(fixture.targetPath, {
+      workspaceId: "workspace-a", databaseWorkspaceId: "workspace-b", includeComposerHeaders: true,
+    }).snapshot;
+    expect(result.appliedSnapshotHash).toBe(workspaceDatabaseSnapshotHash(actual));
+    expect(readValue(fixture.targetPath, "shared")?.value).toBe("after");
+  });
+
+  it.each(["throw", "invalid"])("rolls back when post-write hash validation is %s", async (mode) => {
+    const fixture = await applyFixture();
+    insertText(fixture.database, "shared", "before");
+    fixture.database.close();
+    await expect(applyWorkspaceDatabaseSnapshot({
+      targetPath: fixture.targetPath, backupPath: fixture.backupPath,
+      targetWorkspaceId: "workspace-b",
+      incoming: makeSnapshot("workspace-a", { ItemTable: { shared: text("after") } }),
+      hooks: {
+        postWriteSnapshotHash: () => {
+          if (mode === "throw") throw new Error("post-write verifier failed");
+          return "invalid";
+        },
+      },
+    })).rejects.toThrow(mode === "throw" ? "post-write verifier failed" : "post-write snapshot hash");
+    expect(readValue(fixture.targetPath, "shared")?.value).toBe("before");
+    expect(readValue(fixture.backupPath, "shared")?.value).toBe("before");
+  });
+
+  it("rolls back an overlay whose actual snapshot exceeds the bounded hash capture", async () => {
+    const fixture = await applyFixture();
+    insertText(fixture.database, "local-1", "preserved-1");
+    insertText(fixture.database, "local-2", "preserved-2");
+    fixture.database.close();
+    const hash = vi.fn(workspaceDatabaseSnapshotHash);
+    await expect(applyWorkspaceDatabaseSnapshot({
+      targetPath: fixture.targetPath, backupPath: fixture.backupPath,
+      targetWorkspaceId: "workspace-b",
+      incoming: makeSnapshot("workspace-a", { ItemTable: { "remote-1": text("new-1"), "remote-2": text("new-2") } }),
+      limits: { maxRows: 2 }, hooks: { postWriteSnapshotHash: hash },
+    })).rejects.toThrow("row limit");
+    expect(hash).not.toHaveBeenCalled();
+    expect(readValue(fixture.targetPath, "remote-1")).toBeUndefined();
+    expect(readValue(fixture.targetPath, "local-1")?.value).toBe("preserved-1");
+    expect(readValue(fixture.backupPath, "local-2")?.value).toBe("preserved-2");
+  });
+
   it("maps composer workspace IDs while applying row updates", async () => {
     const fixture = await applyFixture({ composerHeaders: true });
     fixture.database.close();

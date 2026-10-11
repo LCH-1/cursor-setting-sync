@@ -14,6 +14,7 @@ import { portableChatCoreHash, StateVscdbChatAdapter } from "../src/chat/stateVs
 import { captureChunkedChat, chunkedChatMetadata, CHAT_CHUNK_BYTES } from "../src/chat/chunked";
 import { pathExists, readJsonFile, writeJsonAtomic } from "../src/platform/files";
 import type { HelperChange, HelperRequest, HelperResult } from "../src/helper/types";
+import type { ResourceSnapshot } from "../src/types";
 import type { CursorPaths } from "../src/platform/paths";
 import { parseCursorProcessIds } from "../src/platform/compatibility";
 
@@ -95,31 +96,89 @@ afterEach(async () => {
 });
 
 describe.skipIf(!existsSync(HELPER))("live helper, end to end", () => {
-  it("settles existing blobs with a live host PID without quitting or writing the database", async () => {
+  it.each(["single", "independent", "missing-provenance"] as const)("authenticates existing equivalent tips with a live host PID without quitting or writing the database (%s)", async mode => {
     const f = await createFixture();
     const snapshot = chatSnapshot();
-    const content = canonicalBytes(snapshot);
-    const event = await f.repository.publish([{
-      resourceId: `chat/${COMPOSER}`, kind: "chat", content, semanticHash: sha256(content),
-      metadata: { chatSnapshotSchemaVersion: 2, syncOrigin: "agent-kv-enrichment", agentKvEnrichmentAppliesCore: false },
+    const resourceId = `chat/${COMPOSER}`;
+    const coreHash = portableChatCoreHash(snapshot);
+    const sourceProducer = { extensionVersion: f.request.extensionVersion,
+      cursorVersion: f.request.expectedCursorVersion, vscodeVersion: f.request.expectedVscodeVersion };
+    const sourceContent = canonicalBytes({ schemaVersion: 1, composerId: snapshot.composerId,
+      header: snapshot.header, composerData: snapshot.composerData, bubbles: snapshot.bubbles });
+    const source = await f.repository.publish([{
+      resourceId, kind: "chat", content: sourceContent, semanticHash: sha256(sourceContent), parents: [],
+      metadata: { composerId: COMPOSER, workspaceId: null, lastUpdatedAt: 2, bubbleCount: 0,
+        chatSnapshotSchemaVersion: 1, chatCoreHash: coreHash },
     }], []);
+    const sourceId = `${source.eventHash!}#0`;
+    const content = canonicalBytes(snapshot);
+    const enriched: ResourceSnapshot = {
+      resourceId, kind: "chat", content, semanticHash: sha256(content), parents: [sourceId],
+      metadata: { composerId: COMPOSER, workspaceId: null, lastUpdatedAt: 2, bubbleCount: 0,
+        chatSnapshotSchemaVersion: 2, syncOrigin: "agent-kv-enrichment", agentKvEnrichmentAppliesCore: false,
+        chatCoreHash: coreHash, agentKvBlobCount: 0, agentKvReferencedCount: 0, agentKvMissingCount: 0,
+        enrichedFromVersionId: sourceId, enrichedFromSemanticHash: sha256(sourceContent),
+        ...(mode === "missing-provenance" ? {} : { originalProducer: sourceProducer }),
+      },
+    };
+    const event = await f.repository.publish([enriched], []);
+    const firstId = `${event.eventHash!}#0`;
+    let selectedId = firstId;
+    if (mode === "independent") {
+      const peer = await SyncRepository.openWithMasterKey(f.repository.root, join(f.request.storageRoot, "peer"),
+        f.repository.repository, Buffer.from(f.repository.masterKey), f.repository.maxPayloadBytes, sourceProducer);
+      try {
+        new EventReconciler().reconcile(await peer.listEvents(), peer.state, null);
+        const independent = await peer.publish([enriched], []);
+        selectedId = `${independent.eventHash!}#0`;
+      } finally { peer.masterKey.fill(0); }
+    }
     new EventReconciler().reconcile(await f.repository.listEvents(), f.repository.state, null);
-    const tip = f.repository.state.tips[`chat/${COMPOSER}`]![0]!;
+    const tips = f.repository.state.tips[resourceId]!;
+    const tip = tips.find(candidate => candidate.versionId === selectedId)!;
+    expect(tips).toHaveLength(mode === "independent" ? 2 : 1);
+    expect(tips[0]!.versionId).toBe(selectedId);
+    expect(tips.every(candidate => candidate.semanticHash === enriched.semanticHash &&
+      candidate.parents.length === 1 && candidate.parents[0] === sourceId)).toBe(true);
+    if (mode === "independent") {
+      expect(new Set(tips.map(candidate => candidate.deviceId)).size).toBe(2);
+      expect(tips[0]!.payload!.objectId).toBe(tips[1]!.payload!.objectId);
+    }
+    f.repository.state.projections[resourceId] = {
+      resourceId, kind: "chat", versionId: mode === "independent" ? firstId : sourceId,
+      semanticHash: mode === "independent" ? enriched.semanticHash : sha256(sourceContent),
+      ...(mode === "independent" ? { payloadObjectId: tip.payload!.objectId } : {}),
+      sourceChatCoreHash: coreHash, sourceBubbleCount: 0,
+    };
     f.request.mode = "verify-live";
     f.request.extensionHostPid = process.pid;
-    f.request.changes = [{ ...tip, resourceId: `chat/${COMPOSER}` }];
-    f.repository.state.pendingDatabaseChanges = [{ resourceId: `chat/${COMPOSER}`, kind: "chat", eventHash: event.eventHash!, changeIndex: 0 }];
+    f.request.changes = [{ ...tip, resourceId }];
+    const pending = { resourceId, kind: "chat" as const, eventHash: tip.eventHash, changeIndex: tip.changeIndex };
+    f.repository.state.pendingDatabaseChanges = [pending];
     await f.repository.saveState();
+    const beforeTips = structuredClone(tips);
+    const beforeProjection = structuredClone(f.repository.state.projections[resourceId]);
+    const beforeEvents = await f.repository.countEvents();
     const db = new DatabaseSync(f.databasePath);
     try {
       db.prepare("INSERT INTO composerHeaders VALUES (?,NULL,1,2,0,0,0,NULL,?)").run(COMPOSER, snapshot.header.value);
       db.prepare("INSERT INTO cursorDiskKV VALUES (?,?)").run(snapshot.composerData.key, "{}");
+      const beforeRows = [db.prepare("SELECT * FROM composerHeaders ORDER BY composerId").all(),
+        db.prepare("SELECT key,value FROM cursorDiskKV ORDER BY key").all(), db.prepare("SELECT key,value FROM ItemTable ORDER BY key").all()];
       const result = await runHelper(f);
-      expect(result).toMatchObject({ success: true, mode: "verify-live", applied: [`chat/${COMPOSER}`], backupPath: null });
+      expect(result).toMatchObject({ success: true, mode: "verify-live",
+        applied: mode === "missing-provenance" ? [] : [resourceId], backupPath: null, warnings: [] });
       expect(await pathExists(join(f.request.storageRoot, "backups"))).toBe(false);
-      expect(db.prepare("SELECT value FROM cursorDiskKV WHERE key=?").get(snapshot.composerData.key)?.value).toBe("{}");
+      expect([db.prepare("SELECT * FROM composerHeaders ORDER BY composerId").all(),
+        db.prepare("SELECT key,value FROM cursorDiskKV ORDER BY key").all(), db.prepare("SELECT key,value FROM ItemTable ORDER BY key").all()]).toEqual(beforeRows);
       await f.repository.refreshState();
-      expect(f.repository.state.pendingDatabaseChanges).toEqual([]);
+      expect(f.repository.state.pendingDatabaseChanges).toEqual(mode === "missing-provenance" ? [pending] : []);
+      expect(f.repository.state.tips[resourceId]).toEqual(beforeTips);
+      expect(await f.repository.countEvents()).toBe(beforeEvents);
+      if (mode === "missing-provenance") expect(f.repository.state.projections[resourceId]).toEqual(beforeProjection);
+      else expect(f.repository.state.projections[resourceId]).toMatchObject({ versionId: selectedId,
+        semanticHash: enriched.semanticHash, sourceChatCoreHash: coreHash, sourceBubbleCount: 0,
+        retainedLocalHash: sha256(sourceContent) });
     } finally { db.close(); }
   }, 15_000);
 });
@@ -272,6 +331,42 @@ describeBuilt("the offline helper, end to end", () => {
       fixture.request.storageRoot,
     );
     expect(readComposerIds(fixture.databasePath)).not.toContain(COMPOSER);
+  }, 120_000);
+
+  it("does not resurrect an explicit request removed from an existing durable queue", async () => {
+    const fixture = await createFixture();
+    const queuedId = "55555555-aaaa-4aaa-8aaa-555555555555";
+    const snapshots = [COMPOSER, queuedId].map(composerId => {
+      const snapshot = chatSnapshot(composerId);
+      const content = canonicalBytes(snapshot);
+      return {
+        resourceId: `chat/${composerId}`, kind: "chat" as const, content,
+        semanticHash: sha256(content), metadata: {
+          composerId, workspaceId: null, chatSnapshotSchemaVersion: 2,
+          agentKvBlobCount: 0, agentKvReferencedCount: 0, agentKvMissingCount: 0,
+          chatCoreHash: portableChatCoreHash(snapshot),
+        },
+      };
+    });
+    await fixture.repository.publish(snapshots, []);
+    new EventReconciler().reconcile(await fixture.repository.listEvents(), fixture.repository.state, null);
+    fixture.request.changes = snapshots.map(snapshot => ({
+      ...fixture.repository.state.tips[snapshot.resourceId]![0]!, resourceId: snapshot.resourceId,
+    }));
+    const queued = fixture.request.changes.find(change => change.resourceId === `chat/${queuedId}`)!;
+    fixture.repository.state.pendingDatabaseChanges = [{
+      resourceId: queued.resourceId, kind: queued.kind,
+      eventHash: queued.eventHash, changeIndex: queued.changeIndex,
+    }];
+    await fixture.repository.saveState();
+    const result = await runHelper(fixture);
+    expect(result.success, result.error ?? "").toBe(true);
+    expect(result.applied).toContain(`chat/${queuedId}`);
+    expect(result.applied).not.toContain(`chat/${COMPOSER}`);
+    expect(readComposerIds(fixture.databasePath)).toContain(queuedId);
+    expect(readComposerIds(fixture.databasePath)).not.toContain(COMPOSER);
+    const durable = await fixture.repository.stateStore.loadOrCreate(fixture.repository.repository.repositoryId);
+    expect(durable.pendingDatabaseChanges).toEqual([]);
   }, 120_000);
 
   it("drains more than one shutdown page with one global backup", async () => {

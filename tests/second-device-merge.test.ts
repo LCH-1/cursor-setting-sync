@@ -271,7 +271,7 @@ describeBuilt("a second computer joining and merging", () => {
     expect(stillDropped).toHaveLength(2);
   }, 180_000);
 
-  it("two computers working the same workspace converge and then go quiet", async () => {
+  it.each(["durable queue", "explicit request"] as const)("two computers working the same workspace converge and then go quiet (%s)", async applySource => {
     // The scenario the whole extension exists for, end to end through the real
     // helper bundle on both sides: each computer writes a different chat in
     // the same remote workspace and touches the same workspace database, both
@@ -327,7 +327,7 @@ describeBuilt("a second computer joining and merging", () => {
       ]),
       parents,
     };
-    await deviceA.publish(
+    const publishedA = await deviceA.publish(
       [
         sideA,
         chatSnapshot(CHAT_X, WORKSPACE_B),
@@ -342,13 +342,16 @@ describeBuilt("a second computer joining and merging", () => {
       ]),
       parents,
     };
-    await deviceB.publish(
+    const publishedB = await deviceB.publish(
       [
         sideB,
         chatSnapshot(CHAT_Y, WORKSPACE_B),
       ],
       [],
     );
+    for (const device of [deviceA, deviceB]) {
+      new EventReconciler().reconcile(await device.listEvents(), device.state, await device.loadAbsorbedCheckpointManifest());
+    }
     // The real manager records the last exact local scan separately from the
     // repository tip. The helper uses this to recognize each side's
     // pre-merge local form and safely apply the queued synthetic merge.
@@ -356,13 +359,13 @@ describeBuilt("a second computer joining and merging", () => {
       resourceId: wsResourceId,
       kind: "workspace-storage",
       semanticHash: sideA.semanticHash,
-      versionId: null,
+      versionId: deviceA.state.tips[wsResourceId]!.find(tip => tip.eventHash === publishedA.eventHash)!.versionId,
     };
     deviceB.state.projections[wsResourceId] = {
       resourceId: wsResourceId,
       kind: "workspace-storage",
       semanticHash: sideB.semanticHash,
-      versionId: null,
+      versionId: deviceB.state.tips[wsResourceId]!.find(tip => tip.eventHash === publishedB.eventHash)!.versionId,
     };
     await deviceA.saveState();
     await deviceB.saveState();
@@ -413,6 +416,7 @@ describeBuilt("a second computer joining and merging", () => {
     );
     expect(localWorkspaceHash(pathsA)).toBe(sideA.semanticHash);
     expect(localWorkspaceHash(pathsB)).toBe(sideB.semanticHash);
+    writeItemTable(pathsA, [["debug.breakpoint", "fresh-from-a"]]);
 
     // Each side applies the other's chat and the merged workspace through the
     // real helper bundle.
@@ -420,6 +424,8 @@ describeBuilt("a second computer joining and merging", () => {
       [pathsA, deviceA, join(root, "pc-a")],
       [pathsB, deviceB, join(root, "pc-b")],
     ] as const) {
+      await device.refreshState();
+      device.invalidateSharedGraphObservation();
       const projections = (await reconcileFor(device)).projections.filter(
         (projection) =>
           projection.resourceId.startsWith("chat/") ||
@@ -439,6 +445,15 @@ describeBuilt("a second computer joining and merging", () => {
           ? {}
           : { metadata: projection.tip.metadata }),
       }));
+      if (applySource === "durable queue") {
+        device.state.pendingDatabaseChanges = changes.map(change => ({
+          resourceId: change.resourceId, kind: change.kind,
+          eventHash: change.eventHash, changeIndex: change.changeIndex,
+        }));
+        await device.saveState();
+      } else {
+        expect(device.state.pendingDatabaseChanges).toEqual([]);
+      }
       const result = await runHelper(
         deviceRoot,
         repositoryRoot,
@@ -448,6 +463,10 @@ describeBuilt("a second computer joining and merging", () => {
       );
       expect(result.error).toBeNull();
       expect(result.success).toBe(true);
+      expect(result.applied, JSON.stringify({ skipped: result.skipped, warnings: result.warnings })).toEqual(expect.arrayContaining([wsResourceId, `chat/${CHAT_X}`, `chat/${CHAT_Y}`]));
+      await device.refreshState();
+      expect(device.state.pendingDatabaseChanges).toEqual([]);
+      expect((await reconcileFor(device)).conflicts.filter(conflict => conflict.resolvedAt === undefined)).toEqual([]);
     }
 
     // Convergence: both conversations exist on both computers, the workspace
@@ -462,13 +481,24 @@ describeBuilt("a second computer joining and merging", () => {
       );
       expect(merged["notepadData"]).toBe("from-a");
       expect(merged["interactive.sessions"]).toBe("from-b");
+      expect(merged["debug.breakpoint"]).toBe("fresh-from-a");
       expect(merged["only-on-this-computer"]).toBe("kept");
       expect(merged["only-on-the-other-computer"]).toBeUndefined();
     }
 
     // Quiet: re-capturing each side's workspace database exactly as the scan
     // does hashes to the merged tip, so neither computer would publish again.
-    const mergedHash = tipA[0]?.semanticHash;
+    await deviceA.refreshState();
+    await deviceB.refreshState();
+    expect((await reconcileFor(deviceA)).conflicts.filter(conflict => conflict.resolvedAt === undefined)).toEqual([]);
+    expect((await reconcileFor(deviceB)).conflicts.filter(conflict => conflict.resolvedAt === undefined)).toEqual([]);
+    const latestTipA = deviceA.state.tips[wsResourceId] ?? [];
+    const latestTipB = deviceB.state.tips[wsResourceId] ?? [];
+    expect(latestTipA).toHaveLength(1);
+    expect(latestTipB).toHaveLength(1);
+    expect(latestTipA[0]?.versionId).toBe(latestTipB[0]?.versionId);
+    expect(latestTipA[0]?.versionId).not.toBe(tipA[0]?.versionId);
+    const mergedHash = latestTipA[0]?.semanticHash;
     for (const paths of [pathsA, pathsB]) {
       const recaptured = serializeWorkspaceDatabaseSnapshot(
         filterPortableWorkspaceRows(

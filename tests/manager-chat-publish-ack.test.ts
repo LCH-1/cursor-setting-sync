@@ -7,9 +7,12 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 vi.mock("vscode", () => ({ extensions: { all: [] }, workspace: { registerTextDocumentContentProvider: () => ({ dispose() {} }) }, window: { showInformationMessage: async () => undefined, showWarningMessage: async () => undefined } }));
 
 import { StateVscdbChatAdapter, parsePortableChatSnapshot, portableChatCoreHash, type PortableChatSnapshotV1 } from "../src/chat/stateVscdb";
+import * as chatSnapshots from "../src/chat/stateVscdb";
+import * as chatCompatibility from "../src/chat/dataCompatibility";
 import { __testing as helperMainTesting } from "../src/helper/main";
-import { isLiveVerificationCandidate, verifyLiveQueuedChats } from "../src/helper/liveVerification";
+import { isLiveVerificationCandidate, selectEquivalentLiveVerificationTip, verifyLiveQueuedChats } from "../src/helper/liveVerification";
 import type { HelperRequest } from "../src/helper/types";
+import { MAX_PARENTS_PER_CHANGE } from "../src/constants";
 import type { ExtensionConfiguration } from "../src/config";
 import type { CursorPaths } from "../src/platform/paths";
 import { canonicalBytes, sha256 } from "../src/protocol/canonical";
@@ -31,6 +34,265 @@ const resourceId = `chat/${composerId}`;
 afterEach(async () => { vi.restoreAllMocks(); await Promise.all(roots.splice(0).map(root => rm(root, { recursive: true, force: true }))); });
 
 describe("manager local chat publication acknowledgement", () => {
+  it.each([
+    "audited-empty", "provided", "partial", "semantic-mismatch", "operation-mix", "metadata-identity", "stale-selected",
+    "duplicate-selected", "active-conflict", "newer-producer", "newer-other-producer", "missing-provenance",
+    "unsupported-schema", "unsupported-other-metadata", "tampered-selected", "missing-payload", "missing-blob",
+    "corrupt-blob", "changed-core", "recapture", "unauthenticated-other", "manifest-identity", "manifest-payload",
+    "final-tip-change", "final-projection-change", "too-many-tips",
+  ] as const)("authenticates equivalent independent chat tips before a read-only ACK (%s)", async mode => {
+    const f = await fixture();
+    const db = new DatabaseSync(f.request.paths.globalDatabase);
+    try {
+      const blob = Buffer.from("immutable continuation blob");
+      const id = sha256(blob);
+      const empty = mode === "audited-empty";
+      const local: PortableChatSnapshotV1 = empty ? {
+        ...f.chat, bubbles: [], composerData: { ...f.chat.composerData,
+          valueBase64: Buffer.from(JSON.stringify({ fullConversationHeadersOnly: [], conversationState: "~" })).toString("base64") },
+      } : f.chat;
+      if (empty) {
+        db.prepare("DELETE FROM cursorDiskKV WHERE key=?").run(f.chat.bubbles[0]!.key);
+        db.prepare("UPDATE cursorDiskKV SET value=? WHERE key=?").run(Buffer.from(local.composerData.valueBase64, "base64").toString("utf8"), local.composerData.key);
+      }
+      const content = canonicalBytes({ ...local, schemaVersion: mode === "unsupported-schema" ? 99 : 2, agentKv: {
+        blobs: empty ? [] : [{ key: `agentKv:blob:${id}`, valueType: "blob", valueBase64: blob.toString("base64") }],
+        referencedIds: empty ? [] : mode === "partial" ? [id, "f".repeat(64)].sort() : [id],
+        missingIds: mode === "partial" ? ["f".repeat(64)] : [],
+      } });
+      const snapshot: ResourceSnapshot = { ...f.snapshot, content, semanticHash: sha256(content), parents: [], metadata: {
+        ...f.snapshot.metadata, bubbleCount: local.bubbles.length, chatCoreHash: portableChatCoreHash(local),
+        chatSnapshotSchemaVersion: 2, syncOrigin: mode === "partial" ? "auto-merge" : "agent-kv-enrichment", originalProducer: producer,
+        agentKvBlobCount: empty ? 0 : 1, agentKvReferencedCount: empty ? 0 : mode === "partial" ? 2 : 1,
+        agentKvMissingCount: mode === "partial" ? 1 : 0,
+      } };
+      const first = await f.repository.publish([{ ...snapshot, metadata: {
+        ...snapshot.metadata,
+        ...(mode === "newer-other-producer" ? { originalProducer: { ...producer, cursorVersion: "99.0.0" } } : {}),
+        ...(mode === "unsupported-other-metadata" ? { chatSnapshotSchemaVersion: 3 } : {}),
+      } }], []);
+      const firstId = `${first.eventHash!}#0`;
+      const peer = await SyncRepository.openWithMasterKey(f.repository.root, join(f.root, "peer-storage"),
+        f.repository.repository, Buffer.from(f.repository.masterKey), f.repository.maxPayloadBytes,
+        mode === "newer-producer" ? { ...producer, extensionVersion: "99.0.0" } : producer);
+      new EventReconciler().reconcile(await peer.listEvents(), peer.state, null);
+      const second = await peer.publish([{ ...snapshot, metadata: {
+        ...snapshot.metadata,
+        ...(mode === "metadata-identity" ? { composerId: "00000000-0000-4000-8000-000000000999" } : {}),
+        ...(mode === "missing-provenance" ? { originalProducer: null } : {}),
+      } }], []);
+      peer.masterKey.fill(0);
+      new EventReconciler().reconcile(await f.repository.listEvents(), f.repository.state, null);
+      const secondId = `${second.eventHash!}#0`;
+      const tips = f.repository.state.tips[resourceId]!;
+      const selected = tips.find(tip => tip.versionId === secondId)!;
+      expect(tips).toHaveLength(2);
+      expect(tips[0]!.versionId).toBe(secondId);
+      expect(new Set(tips.map(tip => tip.deviceId)).size).toBe(2);
+      expect(tips[0]!.semanticHash).toBe(tips[1]!.semanticHash);
+      expect(tips[0]!.payload!.objectId).toBe(tips[1]!.payload!.objectId);
+      f.repository.state.projections[resourceId] = {
+        resourceId, kind: "chat", versionId: firstId, semanticHash: snapshot.semanticHash,
+        payloadObjectId: selected.payload!.objectId, sourceChatCoreHash: portableChatCoreHash(local),
+        sourceBubbleCount: local.bubbles.length, ...(mode === "recapture" ? { requiresAgentKvRecapture: true } : {}),
+      };
+      const requestedId = mode === "stale-selected" ? `${"f".repeat(64)}#0` : secondId;
+      f.request.changes = [{ ...selected, resourceId, ...(mode === "stale-selected" ? { eventHash: "f".repeat(64) } : {}) }];
+      const pending = { resourceId, kind: "chat" as const,
+        eventHash: requestedId.split("#")[0]!, changeIndex: 0, blockedReason: "Incomplete continuation" };
+      f.repository.state.pendingDatabaseChanges = [pending];
+      if (mode === "semantic-mismatch") tips.find(tip => tip.versionId === firstId)!.semanticHash = "0".repeat(64);
+      if (mode === "operation-mix") tips.find(tip => tip.versionId === firstId)!.operation = "delete";
+      if (mode === "duplicate-selected") tips.push({ ...selected });
+      if (mode === "active-conflict") f.repository.state.conflicts.push({
+        conflictId: "active", resourceId, kind: "chat", baseVersionId: null,
+        tipVersionIds: tips.map(tip => tip.versionId), createdAt: new Date().toISOString(),
+      });
+      if (mode === "too-many-tips") {
+        for (let index = 1; index <= 255; index++) {
+          const hash = index.toString(16).padStart(64, "0");
+          tips.push({ ...selected, eventHash: hash, versionId: `${hash}#0` });
+        }
+      }
+      if (mode === "missing-blob") db.prepare("DELETE FROM cursorDiskKV WHERE key=?").run(`agentKv:blob:${id}`);
+      if (mode === "corrupt-blob") db.prepare("UPDATE cursorDiskKV SET value=? WHERE key=?").run(Buffer.from("corrupt"), `agentKv:blob:${id}`);
+      if (mode === "changed-core") db.prepare("UPDATE cursorDiskKV SET value=? WHERE key=?").run("local edit", local.bubbles[0]!.key);
+      if (["unauthenticated-other", "manifest-identity", "manifest-payload"].includes(mode)) {
+        const read = f.repository.readVersionMetadata.bind(f.repository);
+        vi.spyOn(f.repository, "readVersionMetadata").mockImplementation(async version => {
+          if (version !== firstId) return read(version);
+          if (mode === "unauthenticated-other") throw new Error("Other manifest authentication failed");
+          const data = await read(version);
+          return { ...data, change: { ...data.change,
+            ...(mode === "manifest-identity" ? { resourceId: "chat/00000000-0000-4000-8000-000000000999" } : {}),
+            ...(mode === "manifest-payload" ? { payload: { ...data.change.payload!, objectId: "0".repeat(64) } } : {}),
+          } };
+        });
+      }
+      const read = f.repository.readVersion.bind(f.repository);
+      const payloadRead = vi.spyOn(f.repository, "readVersion").mockImplementation(async version => {
+        if (mode === "missing-payload") throw new Error("Payload unavailable");
+        const data = await read(version);
+        if (mode === "final-tip-change") selected.metadata = { ...selected.metadata, composerId: "changed" };
+        if (mode === "final-projection-change") f.repository.state.projections[resourceId]!.requiresAgentKvRecapture = true;
+        return { ...data, ...(mode === "tampered-selected" ? { content: Buffer.from("tampered") } : {}) };
+      });
+      const before = db.prepare("SELECT key,value FROM cursorDiskKV ORDER BY key").all();
+      const tipsBefore = structuredClone(tips);
+      const projectionBefore = structuredClone(f.repository.state.projections[resourceId]);
+      let verified: string[] = [];
+      if (empty) {
+        expect(sha256(canonicalBytes(local))).not.toBe(snapshot.semanticHash);
+        expect(selectEquivalentLiveVerificationTip(f.repository.state, resourceId, secondId)).toBe(selected);
+        const runtime = f.manager as unknown as {
+          masterKey: Buffer; helperSyncOptions(): HelperRequest["syncOptions"];
+          helper: { verifyWhileRunning: (...args: unknown[]) => Promise<void> };
+          verifyPendingWhileRunning(repository: SyncRepository, manual: boolean): Promise<void>;
+        };
+        runtime.masterKey = Buffer.from(f.repository.masterKey);
+        runtime.helperSyncOptions = () => f.request.syncOptions;
+        const verify = vi.spyOn(runtime.helper, "verifyWhileRunning").mockImplementation(async (...args) => {
+          f.request.changes = args[2] as HelperRequest["changes"];
+          verified = await verifyLiveQueuedChats(f.request, f.repository);
+        });
+        await runtime.verifyPendingWhileRunning(f.repository, true);
+        expect(verify).toHaveBeenCalledOnce();
+      } else verified = await verifyLiveQueuedChats(f.request, f.repository);
+      expect(db.prepare("SELECT key,value FROM cursorDiskKV ORDER BY key").all()).toEqual(before);
+      expect(await f.repository.countEvents()).toBe(2);
+      if (empty || mode === "provided" || mode === "partial") {
+        expect(verified).toEqual([resourceId]);
+        expect(payloadRead.mock.calls.map(([version]) => version)).toEqual([secondId]);
+        expect(f.repository.state.pendingDatabaseChanges).toEqual([]);
+        expect(f.repository.state.tips[resourceId]).toEqual(tipsBefore);
+        expect(f.repository.state.projections[resourceId]).toMatchObject({
+          versionId: secondId, semanticHash: snapshot.semanticHash, sourceChatCoreHash: portableChatCoreHash(local),
+          sourceBubbleCount: local.bubbles.length, retainedLocalHash: sha256(canonicalBytes(local)),
+        });
+        if (empty) {
+          f.internals.adapters = [new StateVscdbChatAdapter(f.request.paths, { periodicDeepVerification: false })];
+          await f.sync();
+          await f.sync();
+          expect(f.repository.state.pendingDatabaseChanges).toEqual([]);
+          expect(await f.repository.countEvents()).toBe(2);
+          expect(f.repository.state.tips[resourceId]).toEqual(tipsBefore);
+        }
+      } else {
+        expect(verified).toEqual([]);
+        expect(f.repository.state.pendingDatabaseChanges).toEqual([pending]);
+        if (mode !== "final-projection-change") expect(f.repository.state.projections[resourceId]).toEqual(projectionBefore);
+      }
+    } finally { db.close(); await f.manager.shutdown(); }
+  });
+
+  it("retains a local v1 edit when all equivalent tips and its authenticated ancestor exceed the parent limit", async () => {
+    const f = await fixture();
+    try {
+      const baseline = await f.repository.publish([{ ...f.snapshot, parents: [] }], []);
+      const baselineId = `${baseline.eventHash!}#0`;
+      const queued = await f.repository.publish([{ ...f.snapshot, parents: [baselineId] }], []);
+      new EventReconciler().reconcile(await f.repository.listEvents(), f.repository.state, null);
+      const selected = f.repository.state.tips[resourceId]![0]!;
+      const tips = Array.from({ length: MAX_PARENTS_PER_CHANGE - 1 }, (_, index) => {
+        const eventHash = `a${index.toString(16).padStart(63, "0")}`;
+        return { ...selected, eventHash, versionId: `${eventHash}#0` };
+      });
+      f.repository.state.tips[resourceId] = [selected, ...tips];
+      f.repository.state.projections[resourceId] = {
+        resourceId, kind: "chat", versionId: baselineId, semanticHash: f.snapshot.semanticHash, sourceBubbleCount: 1,
+      };
+      const pending = { resourceId, kind: "chat" as const, eventHash: queued.eventHash!, changeIndex: 0 };
+      f.repository.state.pendingDatabaseChanges = [pending];
+      f.request.changes = [{ ...selected, resourceId }];
+      const read = f.repository.readVersionMetadata.bind(f.repository);
+      vi.spyOn(f.repository, "readVersionMetadata").mockImplementation(async version => {
+        const tip = tips.find(candidate => candidate.versionId === version);
+        if (tip === undefined) return read(version);
+        return { change: {
+          resourceId, kind: tip.kind, operation: tip.operation, semanticHash: tip.semanticHash,
+          parents: tip.parents, payload: tip.payload!, metadata: tip.metadata!,
+        }, ordering: { versionId: tip.versionId, eventHash: tip.eventHash, deviceId: tip.deviceId, lamport: tip.lamport },
+        producer: tip.producer!, };
+      });
+      const database = new DatabaseSync(f.request.paths.globalDatabase);
+      database.prepare("UPDATE cursorDiskKV SET value=? WHERE key=?").run("new local edit", f.chat.bubbles[0]!.key);
+      const before = database.prepare("SELECT key,value FROM cursorDiskKV ORDER BY key").all();
+      const publish = vi.spyOn(f.repository, "publish");
+      try {
+        expect(selectEquivalentLiveVerificationTip(f.repository.state, resourceId, selected.versionId)).toBe(selected);
+        expect(await verifyLiveQueuedChats(f.request, f.repository)).toEqual([]);
+        expect(publish).not.toHaveBeenCalled();
+        expect(database.prepare("SELECT key,value FROM cursorDiskKV ORDER BY key").all()).toEqual(before);
+        expect(f.repository.state.pendingDatabaseChanges).toEqual([pending]);
+        expect(f.repository.state.projections[resourceId]?.versionId).toBe(baselineId);
+      } finally { database.close(); }
+    } finally { await f.manager.shutdown(); }
+  });
+
+  it.each(["equivalent", "blocked-contract"] as const)("bounds repeated core hashing and isolates authenticated compatibility contracts (%s)", async mode => {
+    const f = await fixture();
+    try {
+      const blob = Buffer.from("immutable continuation blob");
+      const id = sha256(blob);
+      const content = canonicalBytes({ ...f.chat, schemaVersion: 2, agentKv: {
+        blobs: [{ key: `agentKv:blob:${id}`, valueType: "blob", valueBase64: blob.toString("base64") }],
+        referencedIds: [id], missingIds: [],
+      } });
+      const snapshot = { ...f.snapshot, content, semanticHash: sha256(content), metadata: {
+        ...f.snapshot.metadata, chatSnapshotSchemaVersion: 2, agentKvBlobCount: 1, agentKvReferencedCount: 1, agentKvMissingCount: 0,
+      } };
+      const baseline = await f.repository.publish([{ ...snapshot, parents: [] }], []);
+      const baselineId = `${baseline.eventHash!}#0`;
+      const queued = await f.repository.publish([{ ...snapshot, parents: [baselineId] }], []);
+      new EventReconciler().reconcile(await f.repository.listEvents(), f.repository.state, null);
+      const selected = f.repository.state.tips[resourceId]![0]!;
+      const others = Array.from({ length: MAX_PARENTS_PER_CHANGE - 1 }, (_, index) => {
+        const eventHash = `a${index.toString(16).padStart(63, "0")}`;
+        const metadata = { ...selected.metadata };
+        if (index % 4 >= 2) delete metadata.chatSnapshotSchemaVersion;
+        return { ...selected, eventHash, versionId: `${eventHash}#0`, metadata,
+          producer: index % 2 === 0 ? producer : { ...producer, extensionVersion: "1.0.7" } };
+      });
+      f.repository.state.tips[resourceId] = [selected, ...others];
+      f.repository.state.projections[resourceId] = {
+        resourceId, kind: "chat", versionId: baselineId, semanticHash: snapshot.semanticHash, payloadObjectId: selected.payload!.objectId,
+      };
+      const pending = { resourceId, kind: "chat" as const, eventHash: queued.eventHash!, changeIndex: 0 };
+      f.repository.state.pendingDatabaseChanges = [pending];
+      f.request.changes = [{ ...selected, resourceId }];
+      const read = f.repository.readVersionMetadata.bind(f.repository);
+      const authenticatedReads = vi.spyOn(f.repository, "readVersionMetadata").mockImplementation(async version => {
+        const tip = others.find(candidate => candidate.versionId === version);
+        if (tip === undefined) return read(version);
+        return { change: {
+          resourceId, kind: tip.kind, operation: tip.operation, semanticHash: tip.semanticHash,
+          parents: tip.parents, payload: tip.payload!, metadata: tip.metadata,
+        }, ordering: { versionId: tip.versionId, eventHash: tip.eventHash, deviceId: tip.deviceId, lamport: tip.lamport },
+        producer: tip.producer, };
+      });
+      vi.spyOn(chatCompatibility, "requiresCrossVersionInspection").mockReturnValue(true);
+      const compatibility = vi.spyOn(chatCompatibility, "crossVersionChatBlockReason").mockImplementation(async (_content, tip, source) =>
+        mode === "blocked-contract" && source.extensionVersion === "1.0.7" && tip.metadata?.chatSnapshotSchemaVersion === undefined
+          ? "The other authenticated contract cannot be read" : null);
+      const core = vi.spyOn(chatSnapshots, "portableChatCoreHash");
+      const beforeTips = structuredClone(f.repository.state.tips[resourceId]);
+      const database = new DatabaseSync(f.request.paths.globalDatabase, { readOnly: true });
+      try {
+        const beforeRows = database.prepare("SELECT key,value FROM cursorDiskKV ORDER BY key").all();
+        expect(await verifyLiveQueuedChats(f.request, f.repository)).toEqual(mode === "equivalent" ? [resourceId] : []);
+        expect(core).toHaveBeenCalledTimes(mode === "equivalent" ? 2 : 1);
+        expect(compatibility).toHaveBeenCalledTimes(4);
+        expect(new Set(compatibility.mock.calls.map(([, tip, source]) =>
+          JSON.stringify([source.extensionVersion, tip.metadata?.chatSnapshotSchemaVersion ?? null]))).size).toBe(4);
+        expect(new Set(authenticatedReads.mock.calls.map(([version]) => version)).size).toBe(MAX_PARENTS_PER_CHANGE + 1);
+        expect(database.prepare("SELECT key,value FROM cursorDiskKV ORDER BY key").all()).toEqual(beforeRows);
+        expect(f.repository.state.tips[resourceId]).toEqual(beforeTips);
+        expect(f.repository.state.pendingDatabaseChanges).toEqual(mode === "equivalent" ? [] : [pending]);
+        expect(await f.repository.countEvents()).toBe(2);
+      } finally { database.close(); }
+    } finally { await f.manager.shutdown(); }
+  });
+
   it.each(["partial", "complete", "missing-blob", "corrupt-blob", "changed-core", "untrusted-baseline", "different-baseline", "tampered-payload", "recapture", "superseded"] as const)("settles an equivalent v2 merge only after authenticating and observing its existing rows (%s)", async mode => {
     const f = await fixture();
     const db = new DatabaseSync(f.request.paths.globalDatabase);
@@ -175,7 +437,7 @@ describe("manager local chat publication acknowledgement", () => {
       blobs: [{ key: `agentKv:blob:${id}`, valueType: "blob", valueBase64: blob.toString("base64") }], referencedIds: [id], missingIds: [],
     } });
     await f.repository.publish([{ ...f.snapshot, content, semanticHash: sha256(content), metadata: {
-      ...f.snapshot.metadata, chatSnapshotSchemaVersion: 2, syncOrigin: "agent-kv-enrichment", agentKvEnrichmentAppliesCore: false,
+      ...f.snapshot.metadata, chatSnapshotSchemaVersion: 2, syncOrigin: "agent-kv-enrichment", originalProducer: producer, agentKvEnrichmentAppliesCore: false,
       agentKvBlobCount: 1, agentKvReferencedCount: 1, agentKvMissingCount: 0,
     } }], []);
     const runtime = f.manager as unknown as {
@@ -208,7 +470,7 @@ describe("manager local chat publication acknowledgement", () => {
       const id = sha256(blob);
       const enriched = { ...f.chat, schemaVersion: 2, agentKv: { blobs: [{ key: `agentKv:blob:${id}`, valueType: "blob", valueBase64: blob.toString("base64") }], referencedIds: [id], missingIds: [] } };
       const content = mode === "v1" ? f.snapshot.content : canonicalBytes(enriched);
-      const metadata = mode === "v1" ? f.snapshot.metadata! : { ...f.snapshot.metadata, chatSnapshotSchemaVersion: 2, syncOrigin: "agent-kv-enrichment", agentKvEnrichmentAppliesCore: mode === "core-present" || mode === "core-changed" };
+      const metadata = mode === "v1" ? f.snapshot.metadata! : { ...f.snapshot.metadata, chatSnapshotSchemaVersion: 2, syncOrigin: "agent-kv-enrichment", originalProducer: producer, agentKvEnrichmentAppliesCore: mode === "core-present" || mode === "core-changed" };
       const event = await f.repository.publish([{ ...f.snapshot, content, semanticHash: sha256(content), metadata, parents: [] }], []);
       const versionId = `${event.eventHash!}#0`;
       new EventReconciler().reconcile(await f.repository.listEvents(), f.repository.state, null);

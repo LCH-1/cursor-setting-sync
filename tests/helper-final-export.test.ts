@@ -50,6 +50,9 @@ import type {
 import type { PortableStoreSnapshot } from "../src/chat/storeDb";
 import type { ResourceSnapshot } from "../src/types";
 import { DEFAULT_IGNORED_SETTINGS } from "../src/resources/settings";
+import { captureWorkspaceDatabaseSnapshot, parseWorkspaceDatabaseSnapshot, serializeWorkspaceDatabaseSnapshot } from "../src/helper/workspaceDatabaseMerge";
+import { applyNonGlobalChanges } from "../src/helper/resourceApply";
+import { filterPortableWorkspaceRows } from "../src/resources/workspaceStatePolicy";
 
 const PASSPHRASE = "a sufficiently long final export passphrase";
 const MAX_PAYLOAD_BYTES = 1024 * 1024;
@@ -1982,6 +1985,233 @@ interface Fixture {
   database: DatabaseSync;
   repository: SyncRepository;
   request: HelperRequest;
+}
+
+describe("offline workspace settlement after the final local export", () => {
+  it.each(["settled", "protected", "incomplete", "disabled", "reopened"] as const)("preserves the latest local rows and settles the fork in this shutdown (%s)", async mode => {
+    const fixture = await createWorkspaceFinalExportFixture();
+    const { databasePath, resourceId, base } = fixture;
+    const source = parseWorkspaceDatabaseSnapshot((await fixture.repository.readVersion(base.versionId)).content!);
+    source.tables.find(table => table.name === "cursorDiskKV")!.rows.push({ key: "peer", values: [{ type: "text", value: "remote row" }] });
+    const content = serializeWorkspaceDatabaseSnapshot(source);
+    const peer = await SyncRepository.open(fixture.request.repositoryRoot, join(fixture.request.storageRoot, "peer"), PASSPHRASE, MAX_PAYLOAD_BYTES, base.producer!);
+    const remote = await peer.publish([{ resourceId, kind: "workspace-storage", content, semanticHash: sha256(content), parents: [base.versionId], metadata: { ...base.metadata, plainBytes: content.byteLength } }], []);
+    fixture.repository.state.pendingDatabaseChanges = [{ resourceId, kind: "workspace-storage", eventHash: remote.eventHash!, changeIndex: 0 }];
+    const local = new DatabaseSync(databasePath);
+    local.prepare("INSERT INTO cursorDiskKV VALUES(?,?)").run("local", "shutdown edit");
+    local.close();
+    fixture.repository.invalidateSharedGraphObservation();
+    const first = await helperMainTesting.exportFinalChanges(fixture.request, fixture.repository, () => {}, "workspace-storage");
+    expect(fixture.repository.state.conflicts.some(conflict => conflict.resourceId === resourceId && conflict.resolvedAt === undefined)).toBe(true);
+    // This edit happens while already conflicted and must enter the merge too.
+    const latest = new DatabaseSync(databasePath);
+    latest.prepare("INSERT INTO cursorDiskKV VALUES(?,?)").run("latest", "after fork");
+    latest.close();
+    if (mode === "protected") first.protectedLocalResourceIds.push(resourceId);
+    if (mode === "incomplete") first.incompleteKinds.push("workspace-storage");
+    if (mode === "disabled") fixture.request.syncOptions.syncWorkspaceStorage = false;
+    const beforeHead = fixture.repository.state.ownStreamHead;
+    const guard = vi.fn(async () => { if (mode === "reopened") throw new Error("Cursor reopened"); });
+    if (mode === "reopened") {
+      await expect(helperMainTesting.settleOfflineWorkspaceChanges(fixture.request, fixture.repository, first, guard, () => {})).rejects.toThrow("Cursor reopened");
+      expect(fixture.repository.state.ownStreamHead).toBe(beforeHead);
+      return;
+    }
+    const outcome = await helperMainTesting.settleOfflineWorkspaceChanges(fixture.request, fixture.repository, first, guard, () => {});
+    if (mode !== "settled") {
+      expect(fixture.repository.state.ownStreamHead).toBe(beforeHead);
+      const protectedDb = new DatabaseSync(databasePath, { readOnly: true });
+      try { expect(protectedDb.prepare("SELECT value FROM cursorDiskKV WHERE key='latest'").get()?.value).toBe("after fork"); }
+      finally { protectedDb.close(); }
+      return;
+    }
+    expect(outcome.warnings).toEqual([]);
+    expect(fixture.repository.state.conflicts.filter(conflict => conflict.resolvedAt === undefined)).toEqual([]);
+    const tip = fixture.repository.state.tips[resourceId]![0]!;
+    expect(outcome.verifiedApplyVersionIds).toContain(tip.versionId);
+    const snapshot = parseWorkspaceDatabaseSnapshot((await fixture.repository.readVersion(tip.versionId)).content!);
+    expect(snapshot.tables.find(table => table.name === "cursorDiskKV")!.rows.map(row => row.key)).toEqual(["latest", "local", "peer", "shared"]);
+    const prepared = await prepareChanges(fixture.repository, [helperChange(tip, resourceId)]);
+    const applied = await applyNonGlobalChanges(fixture.request, prepared.prepared);
+    expect(applied.failures).toEqual([]);
+    expect(applied.applied).toEqual([resourceId]);
+    markAppliedProjections(fixture.repository, [helperChange(tip, resourceId)], applied.applied, new Set(applied.retainedLocal), applied.retainedLocalHashes);
+    await fixture.repository.saveState();
+    const eventCount = (await fixture.repository.listEvents()).length;
+    const next = await helperMainTesting.exportFinalChanges(fixture.request, fixture.repository, () => {}, "workspace-storage");
+    await helperMainTesting.settleOfflineWorkspaceChanges(fixture.request, fixture.repository, next, guard, () => {});
+    expect((await fixture.repository.listEvents()).length).toBe(eventCount);
+    expect(fixture.repository.state.pendingDatabaseChanges).toEqual([]);
+    const actual = new DatabaseSync(databasePath, { readOnly: true });
+    try { expect(actual.prepare("SELECT key FROM cursorDiskKV ORDER BY key").all().map(row => row.key)).toEqual(["latest", "local", "peer", "shared"]); }
+    finally { actual.close(); }
+    expect(guard).toHaveBeenCalled();
+  });
+
+  it.each(["authenticated", "missing"] as const)("preserves a legacy unpublished workspace observation after online resolution (%s provenance)", async provenance => {
+    const fixture = await createWorkspaceFinalExportFixture();
+    const { databasePath, resourceId, base, workspaceId } = fixture;
+    const original = parseWorkspaceDatabaseSnapshot((await fixture.repository.readVersion(base.versionId)).content!);
+    const ownBranch = structuredClone(original);
+    ownBranch.tables.find(table => table.name === "cursorDiskKV")!.rows.push({ key: "own", values: [{ type: "text", value: "published local row" }] });
+    const ownBytes = serializeWorkspaceDatabaseSnapshot(ownBranch);
+    await fixture.repository.publish([{ resourceId, kind: "workspace-storage", content: ownBytes, semanticHash: sha256(ownBytes), parents: [base.versionId], metadata: { ...base.metadata, plainBytes: ownBytes.byteLength } }], []);
+    const peerBranch = structuredClone(original);
+    peerBranch.tables.find(table => table.name === "cursorDiskKV")!.rows.push({ key: "peer", values: [{ type: "text", value: "remote row" }] });
+    const peerBytes = serializeWorkspaceDatabaseSnapshot(peerBranch);
+    const peer = await SyncRepository.open(fixture.request.repositoryRoot, join(fixture.request.storageRoot, "peer"), PASSPHRASE, MAX_PAYLOAD_BYTES, base.producer!);
+    await peer.publish([{ resourceId, kind: "workspace-storage", content: peerBytes, semanticHash: sha256(peerBytes), parents: [base.versionId], metadata: { ...base.metadata, plainBytes: peerBytes.byteLength } }], []);
+    fixture.repository.invalidateSharedGraphObservation();
+    new EventReconciler().reconcile(await fixture.repository.listEvents(), fixture.repository.state, null);
+    expect(fixture.repository.state.tips[resourceId]).toHaveLength(2);
+    const merged = structuredClone(ownBranch);
+    merged.tables.find(table => table.name === "cursorDiskKV")!.rows.push({ key: "peer", values: [{ type: "text", value: "remote row" }] });
+    const mergedBytes = serializeWorkspaceDatabaseSnapshot(merged);
+    const online = await fixture.repository.publish([{ resourceId, kind: "workspace-storage", content: mergedBytes, semanticHash: sha256(mergedBytes),
+      parents: fixture.repository.state.tips[resourceId]!.map(tip => tip.versionId), metadata: { ...base.metadata, plainBytes: mergedBytes.byteLength, syncOrigin: "auto-merge" } }], []);
+    new EventReconciler().reconcile(await fixture.repository.listEvents(), fixture.repository.state, null);
+    expect(fixture.repository.state.conflicts.filter(conflict => conflict.resolvedAt === undefined)).toEqual([]);
+    fixture.repository.state.pendingDatabaseChanges = [{ resourceId, kind: "workspace-storage", eventHash: online.eventHash!, changeIndex: 0 }];
+    const local = new DatabaseSync(databasePath);
+    local.prepare("UPDATE cursorDiskKV SET value=? WHERE key='shared'").run("unpublished shutdown edit");
+    local.close();
+    const localBytes = serializeWorkspaceDatabaseSnapshot(filterPortableWorkspaceRows(captureWorkspaceDatabaseSnapshot(databasePath, {
+      workspaceId, includeComposerHeaders: true,
+    }).snapshot));
+    fixture.repository.state.projections[resourceId]!.semanticHash = sha256(localBytes);
+    fixture.repository.state.projections[resourceId]!.versionId = base.versionId;
+    fixture.repository.state.projections[resourceId]!.sourceTimestamp = (await stat(databasePath)).mtimeMs;
+    if (provenance === "missing") {
+      const read = fixture.repository.readVersionMetadata.bind(fixture.repository);
+      vi.spyOn(fixture.repository, "readVersionMetadata").mockImplementation(async versionId => {
+        if (versionId === base.versionId) throw new Error("Legacy source version is unavailable");
+        return read(versionId);
+      });
+    }
+    const first = await helperMainTesting.exportFinalChanges(fixture.request, fixture.repository, () => {}, "workspace-storage");
+    if (provenance === "missing") {
+      expect(first.protectedLocalResourceIds).toContain(resourceId);
+      expect(helperMainTesting.finalExportApplyBlockReason({ resourceId, kind: "workspace-storage" }, first)).not.toBeNull();
+      return;
+    }
+    expect(first.protectedLocalResourceIds).toEqual([]);
+    expect(fixture.repository.state.tips[resourceId]!.some(tip => tip.semanticHash === sha256(localBytes))).toBe(true);
+    const settled = await helperMainTesting.settleOfflineWorkspaceChanges(fixture.request, fixture.repository, first, async () => {}, () => {});
+    expect(settled.warnings).toEqual([]);
+    expect(fixture.repository.state.conflicts.filter(conflict => conflict.resolvedAt === undefined)).toEqual([]);
+    const current = fixture.repository.state.tips[resourceId]![0]!;
+    expect(settled.verifiedApplyVersionIds).toContain(current.versionId);
+    const prepared = await prepareChanges(fixture.repository, [helperChange(current, resourceId)]);
+    const applied = await applyNonGlobalChanges(fixture.request, prepared.prepared);
+    expect(applied.failures).toEqual([]);
+    const verified = new DatabaseSync(databasePath, { readOnly: true });
+    try {
+      expect(verified.prepare("SELECT value FROM cursorDiskKV WHERE key='shared'").get()?.value).toBe("unpublished shutdown edit");
+      expect(verified.prepare("SELECT key FROM cursorDiskKV ORDER BY key").all().map(row => row.key)).toEqual(["own", "peer", "shared"]);
+    } finally {
+      verified.close();
+    }
+  });
+
+  it("preserves the acknowledged overlay hash through final export and a later incoming tip", async () => {
+    const fixture = await createWorkspaceFinalExportFixture();
+    const { databasePath, resourceId, base } = fixture;
+    const local = new DatabaseSync(databasePath);
+    local.prepare("INSERT INTO cursorDiskKV VALUES(?,?)").run("local-only", "preserved local row");
+    local.close();
+    const remote = parseWorkspaceDatabaseSnapshot((await fixture.repository.readVersion(base.versionId)).content!);
+    remote.tables.find(table => table.name === "cursorDiskKV")!.rows[0]!.values = [{ type: "text", value: "first remote row" }];
+    const peer = await SyncRepository.open(fixture.request.repositoryRoot, join(fixture.request.storageRoot, "peer"), PASSPHRASE, MAX_PAYLOAD_BYTES, base.producer!);
+    let parent = base.versionId;
+    for (const [index, value] of ["first remote row", "second remote row"].entries()) {
+      remote.tables.find(table => table.name === "cursorDiskKV")!.rows[0]!.values = [{ type: "text", value }];
+      const content = serializeWorkspaceDatabaseSnapshot(remote);
+      const published = await peer.publish([{ resourceId, kind: "workspace-storage", content, semanticHash: sha256(content), parents: [parent],
+        metadata: { ...base.metadata, plainBytes: content.byteLength, syncOrigin: "auto-merge" } }], []);
+      fixture.repository.invalidateSharedGraphObservation();
+      new EventReconciler().reconcile(await fixture.repository.listEvents(), fixture.repository.state, null);
+      const tip = fixture.repository.state.tips[resourceId]![0]!;
+      parent = tip.versionId;
+      fixture.request.requestId = index === 0 ? "00000000-0000-4000-8000-000000000091" : "00000000-0000-4000-8000-000000000092";
+      const prepared = await prepareChanges(fixture.repository, [helperChange(tip, resourceId)]);
+      const applied = await applyNonGlobalChanges(fixture.request, prepared.prepared);
+      expect(applied.failures).toEqual([]);
+      const retainedHash = applied.retainedLocalHashes[resourceId];
+      expect(retainedHash).toMatch(/^[a-f0-9]{64}$/);
+      markAppliedProjections(fixture.repository, [helperChange(tip, resourceId)], applied.applied, new Set(applied.retainedLocal), applied.retainedLocalHashes);
+      const eventCount = (await fixture.repository.listEvents()).length;
+      const first = await helperMainTesting.exportFinalChanges(fixture.request, fixture.repository, () => {}, "workspace-storage");
+      expect(first.warnings).toEqual([]);
+      expect(fixture.repository.state.projections[resourceId]?.retainedLocalHash).toBe(retainedHash);
+      expect((await fixture.repository.listEvents()).length).toBe(eventCount);
+      fixture.repository.state.pendingDatabaseChanges = [{ resourceId, kind: "workspace-storage", eventHash: published.eventHash!, changeIndex: 0 }];
+      const second = await helperMainTesting.exportFinalChanges(fixture.request, fixture.repository, () => {}, "workspace-storage");
+      expect(second.warnings).toEqual([]);
+      expect(fixture.repository.state.projections[resourceId]?.retainedLocalHash).toBe(retainedHash);
+      expect((await fixture.repository.listEvents()).length).toBe(eventCount);
+    }
+  });
+
+  it("protects a merged workspace when its later forced scan fails after an earlier version was verified", async () => {
+    const fixture = await createWorkspaceFinalExportFixture();
+    const { databasePath, resourceId, base } = fixture;
+    const peerSnapshot = parseWorkspaceDatabaseSnapshot((await fixture.repository.readVersion(base.versionId)).content!);
+    peerSnapshot.tables.find(table => table.name === "cursorDiskKV")!.rows.push({ key: "peer", values: [{ type: "text", value: "remote row" }] });
+    const content = serializeWorkspaceDatabaseSnapshot(peerSnapshot);
+    const peer = await SyncRepository.open(fixture.request.repositoryRoot, join(fixture.request.storageRoot, "peer"), PASSPHRASE, MAX_PAYLOAD_BYTES, base.producer!);
+    const remote = await peer.publish([{ resourceId, kind: "workspace-storage", content, semanticHash: sha256(content), parents: [base.versionId],
+      metadata: { ...base.metadata, plainBytes: content.byteLength } }], []);
+    fixture.repository.state.pendingDatabaseChanges = [{ resourceId, kind: "workspace-storage", eventHash: remote.eventHash!, changeIndex: 0 }];
+    const edited = new DatabaseSync(databasePath);
+    edited.prepare("INSERT INTO cursorDiskKV VALUES(?,?)").run("local", "final local edit");
+    edited.close();
+    fixture.repository.invalidateSharedGraphObservation();
+    const first = await helperMainTesting.exportFinalChanges(fixture.request, fixture.repository, () => {}, "workspace-storage");
+    expect(first.verifiedApplyVersionIds).toContain(`${remote.eventHash}#0`);
+    const publish = fixture.repository.publish.bind(fixture.repository);
+    vi.spyOn(fixture.repository, "publish").mockImplementation(async (...args) => {
+      const result = await publish(...args);
+      if (args[0].some(snapshot => snapshot.resourceId === resourceId && snapshot.metadata?.syncOrigin === "auto-merge")) {
+        const invalidated = new DatabaseSync(databasePath);
+        invalidated.exec("ALTER TABLE ItemTable RENAME TO unsupportedItemTable");
+        invalidated.close();
+      }
+      return result;
+    });
+    const settled = await helperMainTesting.settleOfflineWorkspaceChanges(fixture.request, fixture.repository, first, async () => {}, () => {});
+    const current = fixture.repository.state.tips[resourceId]![0]!;
+    expect(current.versionId).not.toBe(`${remote.eventHash}#0`);
+    expect(settled.verifiedApplyVersionIds).toContain(`${remote.eventHash}#0`);
+    expect(settled.protectedLocalResourceIds.includes(resourceId) || settled.incompleteKinds.includes("workspace-storage")).toBe(true);
+    expect(helperMainTesting.finalExportApplyBlockReason(helperChange(current, resourceId), settled)).not.toBeNull();
+    expect(fixture.repository.state.pendingDatabaseChanges.some(pending => pending.resourceId === resourceId)).toBe(true);
+    const preserved = new DatabaseSync(databasePath, { readOnly: true });
+    try {
+      expect(preserved.prepare("SELECT value FROM cursorDiskKV WHERE key='local'").get()?.value).toBe("final local edit");
+      expect(preserved.prepare("SELECT value FROM cursorDiskKV WHERE key='peer'").get()).toBeUndefined();
+    } finally {
+      preserved.close();
+    }
+  });
+});
+
+async function createWorkspaceFinalExportFixture() {
+  const fixture = await createFixture();
+  fixture.database.close();
+  fixture.request.syncOptions.syncWorkspaceStorage = true;
+  const workspaceId = "1234567890abcdef1234567890abcdef";
+  const directory = join(fixture.request.paths.workspaceStorageRoot, workspaceId);
+  const databasePath = join(directory, "state.vscdb");
+  await mkdir(directory, { recursive: true });
+  await writeFile(join(directory, "workspace.json"), JSON.stringify({ folder: "vscode-remote://ssh-remote+test/project" }));
+  const database = new DatabaseSync(databasePath);
+  database.exec("CREATE TABLE ItemTable(key TEXT PRIMARY KEY,value TEXT); CREATE TABLE cursorDiskKV(key TEXT PRIMARY KEY,value TEXT)");
+  database.prepare("INSERT INTO cursorDiskKV VALUES(?,?)").run("shared", "base");
+  database.close();
+  await helperMainTesting.exportFinalChanges(fixture.request, fixture.repository, () => {}, "workspace-storage");
+  const resourceId = workspaceStorageResourceId(`${workspaceId}/state.vscdb`);
+  const base = fixture.repository.state.tips[resourceId]![0]!;
+  return { ...fixture, workspaceId, databasePath, resourceId, base };
 }
 
 async function createFixture(maxPayloadBytes = MAX_PAYLOAD_BYTES): Promise<Fixture> {

@@ -30,9 +30,11 @@ Cursor versions do not need to match exactly.
 - Unknown repository protocol versions fail closed before the client publishes local changes.
 - Safe but unknown resource kinds from a newer extension remain in the immutable log; an older extension continues applying kinds it understands and picks up the deferred kind after it is updated.
 
-An equivalent queued v2 chat is settled without database writes only after authenticating its baseline and verifying its existing conversation core and every supplied continuation blob. Missing continuation data remains missing and is never installed or reported as repaired.
+An equivalent queued v2 chat is settled without database writes only after authenticating its baseline and verifying its existing conversation core and every supplied continuation blob. Independently published tips with identical content use the same proof after authenticating each current branch, while their version history is preserved. Missing continuation data remains missing and is never installed or reported as repaired.
 
 Workspace header snapshots preserve known optional fields, including explicit null values, while old payloads and Cursor schemas remain supported. Unsupported populated fields stay blocked before any database write. Cursor's permanent non-chat draft placeholders are excluded from continuation enrichment, including old repository entries. A clean shutdown export clears prior helper warnings at the next startup; online verification alone does not conceal them.
+
+Workspace database conflicts can merge more than two authenticated branches while preserving every original parent. The shutdown helper also merges workspace changes after exporting the latest local rows and verifies the merged target again before applying it. It records the exact committed local version and the portable hash of the written database, so preserved local rows do not trigger repeated publication or queued applies. Ambiguous edits, unsupported schemas, incomplete scans, and newly reopened Cursor windows retain their safety blocks.
 
 Local database capability checks, authenticated payload hashes, complete continuation verification, and backups still apply. The shutdown helper independently inspects the installed Cursor and verifies incoming bytes before writing.
 
