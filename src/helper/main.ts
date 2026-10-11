@@ -1,7 +1,7 @@
 import { execFile, spawn } from "node:child_process";
 import { promisify } from "node:util";
 import { readFile, readdir, rm, stat } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { inspectSqliteCapabilities, openDatabase } from "../platform/sqlite";
 import {
   cursorExitTimeoutDetail,
@@ -33,6 +33,7 @@ import type {
 import {
   isMissingPathError,
   pathExists,
+  readFileWithinRoot,
   readJsonFile,
   writeJsonAtomic,
 } from "../platform/files";
@@ -61,6 +62,7 @@ import {
 import { chatContinuationApplyBlockReason } from "../sync/chatContinuationPolicy";
 import { isOfflineApplyExcludedIncomingResource } from "../sync/incomingResourcePolicy";
 import { canonicalBytes, sha256 } from "../protocol/canonical";
+import { buffersFitJsonStructureBudget } from "../protocol/jsonStructure";
 import {
   StateVscdbChatAdapter,
   isPortableChatSnapshotV2,
@@ -104,8 +106,9 @@ import {
   ExtensionsAdapter,
   createExtensionIgnoreMatcher,
 } from "../resources/extensions";
-import { isWorkspaceStateDatabasePath, WorkspaceStorageAdapter, workspaceStorageResourceId } from "../resources/workspaceStorage";
+import { isWorkspaceStateDatabasePath, isIgnoredWorkspaceUri, WorkspaceStorageAdapter, WorkspaceDatabaseRecoveryRequiredError, workspaceStorageResourceId, type WorkspaceDatabaseRecoveryCandidate, type WorkspaceDatabaseRecoveryResult } from "../resources/workspaceStorage";
 import { parseWorkspaceDatabaseSnapshot } from "./workspaceDatabaseMerge";
+import { repairWorkspaceDatabaseIfSafe, replayInterruptedWorkspaceDatabaseRepairs } from "./workspaceDatabaseRepair";
 import { createIgnoreMatcher } from "../resources/ignorePatterns";
 import {
   disposeResourceAdapters,
@@ -266,6 +269,16 @@ async function run(): Promise<void> {
         }
       };
       const recoveryNotices: string[] = [];
+      const workspaceRecovery = await replayInterruptedWorkspaceDatabaseRepairs({
+        backupRoot: workspaceRepairRoot(request),
+        workspaceStorageRoot: request.paths.workspaceStorageRoot,
+        assertOffline: ensureCursorStillClosed,
+        heartbeat: () => lock.refresh(),
+      });
+      const repairRefusals = workspaceRecovery.results.filter(({ status }) => status === "refused");
+      if (repairRefusals.length > 0) {
+        throw new WorkspaceDatabaseRecoveryRequiredError(`Interrupted workspace database recovery remains unresolved; all data was preserved: ${repairRefusals.map(({ reason }) => reason ?? "the original generation could not be verified").join("; ")}`);
+      }
       await recoverInterruptedApplyJournals(
         request.storageRoot,
         request.paths.globalDatabase,
@@ -282,6 +295,9 @@ async function run(): Promise<void> {
         },
         recoveryNotices,
       );
+      result.skipped.push(...workspaceRecovery.results.map(({ status, backupPath }) =>
+        `Workspace database recovery ${status}; original recovery bundle: ${backupPath}`,
+      ));
       if (result.success) {
         try {
           const maintenance = await maintainCompressedBackups({
@@ -347,6 +363,7 @@ async function run(): Promise<void> {
         request.restart &&
         cursorExitConfirmed &&
         !cursorStillRunning &&
+        !(error instanceof WorkspaceDatabaseRecoveryRequiredError) &&
         (await databaseIsHealthy(request.paths.globalDatabase))
       ) {
         restartCursor(request);
@@ -466,7 +483,7 @@ async function executeRequest(
 
   const explicitApplyFallbackAllowed = request.mode === "apply-and-restart" &&
     repository.state.pendingDatabaseChanges.length === 0;
-  let exported = await exportFinalChanges(request, repository, heartbeat);
+  let exported = await exportFinalChanges(request, repository, heartbeat, false, ensureExclusiveAccess);
   exported = await settleOfflineChatChanges(request, repository, exported, ensureExclusiveAccess, heartbeat);
   exported = await settleOfflineWorkspaceChanges(request, repository, exported, ensureExclusiveAccess, heartbeat);
   // Everything that means a resource did NOT reach the repository: a git
@@ -705,7 +722,7 @@ async function settleOfflineChatChanges(
     heartbeat();
     // A partial peer tip only becomes an apply target after migration. Its
     // first forced local scan can reveal an edit that needs the second round.
-    const chats = await exportFinalChanges(request, repository, heartbeat, true);
+    const chats = await exportFinalChanges(request, repository, heartbeat, true, ensureExclusiveAccess);
     exported = {
       warnings: [...exported.warnings, ...chats.warnings],
       notices: [...exported.notices, ...chats.notices],
@@ -745,7 +762,7 @@ async function settleOfflineWorkspaceChanges(
     }
     await ensureExclusiveAccess();
     heartbeat();
-    const workspaces = await exportFinalChanges(request, repository, heartbeat, "workspace-storage");
+    const workspaces = await exportFinalChanges(request, repository, heartbeat, "workspace-storage", ensureExclusiveAccess);
     exported = {
       warnings: [...exported.warnings, ...workspaces.warnings],
       notices: [...exported.notices, ...workspaces.notices],
@@ -1057,11 +1074,67 @@ interface FinalExportOutcome {
   verifiedApplyVersionIds: string[];
 }
 
+function workspaceRepairRoot(request: HelperRequest): string {
+  return join(request.storageRoot, "workspace-database-repair");
+}
+
+async function recoverFinalWorkspaceDatabase(
+  request: HelperRequest,
+  candidate: WorkspaceDatabaseRecoveryCandidate,
+  ensureExclusiveAccess: () => Promise<void>,
+  heartbeat: () => void,
+): Promise<WorkspaceDatabaseRecoveryResult> {
+  if (candidate.workspaceUri === null || candidate.actualRelativePath !== `${candidate.actualWorkspaceId}/state.vscdb` ||
+    resolve(candidate.path) !== resolve(join(request.paths.workspaceStorageRoot, candidate.actualRelativePath))) {
+    return { retry: false, reason: "the exact workspace identity could not be verified" };
+  }
+  let metadataBytes: Buffer;
+  try {
+    metadataBytes = await readFileWithinRoot(request.paths.workspaceStorageRoot,
+      `${candidate.actualWorkspaceId}/workspace.json`, 1024 * 1024);
+    if (!buffersFitJsonStructureBudget([metadataBytes])) {
+      return { retry: false, reason: "workspace identity metadata exceeds its inspection limit" };
+    }
+    const metadata = JSON.parse(metadataBytes.toString("utf8")) as { folder?: unknown; workspace?: unknown };
+    const uri = typeof metadata.folder === "string" ? metadata.folder :
+      typeof metadata.workspace === "string" ? metadata.workspace : null;
+    if (uri !== candidate.workspaceUri || isIgnoredWorkspaceUri(uri,
+      createIgnoreMatcher(request.syncOptions.ignoredWorkspaces ?? []))) {
+      return { retry: false, reason: "workspace identity or sync policy changed before recovery" };
+    }
+  } catch {
+    return { retry: false, reason: "workspace identity metadata could not be verified" };
+  }
+  await ensureExclusiveAccess();
+  heartbeat();
+  const repaired = await repairWorkspaceDatabaseIfSafe({
+    databasePath: candidate.path,
+    workspaceStorageRoot: request.paths.workspaceStorageRoot,
+    backupRoot: workspaceRepairRoot(request),
+    expectedWorkspaceJsonSha256: sha256(metadataBytes),
+    assertOffline: ensureExclusiveAccess,
+    heartbeat,
+  });
+  if (repaired.status === "refused") {
+    if (repaired.recoveryRequired) {
+      throw new WorkspaceDatabaseRecoveryRequiredError(`Workspace database recovery is incomplete; all data was preserved: ${repaired.reason ?? repaired.journalPath}`);
+    }
+    return { retry: false, reason: repaired.reason ?? "the full original data could not be safely preserved" };
+  }
+  return {
+    retry: true,
+    ...(repaired.status === "repaired" ? {
+      notice: `Automatically repaired ${candidate.resourceId} after preserving its original data; recovery bundle: ${repaired.backupPath}`,
+    } : {}),
+  };
+}
+
 async function exportFinalChanges(
   request: HelperRequest,
   repository: SyncRepository,
   heartbeat: () => void = () => {},
   scope: boolean | "workspace-storage" = false,
+  ensureExclusiveAccess?: () => Promise<void>,
 ): Promise<FinalExportOutcome> {
   const reconciler = new EventReconciler();
   const checkpoint = await absorbedCheckpointManifest(repository);
@@ -1184,7 +1257,13 @@ async function exportFinalChanges(
         request.syncOptions.maxPayloadBytes,
         createIgnoreMatcher(request.syncOptions.ignoredWorkspaces ?? []),
         false,
-        { forceVerificationResourceIds: forceTargetVerificationResourceIds },
+        {
+          forceVerificationResourceIds: forceTargetVerificationResourceIds,
+          ...(ensureExclusiveAccess === undefined ? {} : {
+            recoverDatabase: (candidate: WorkspaceDatabaseRecoveryCandidate) =>
+              recoverFinalWorkspaceDatabase(request, candidate, ensureExclusiveAccess, heartbeat),
+          }),
+        },
       ),
     );
   }
@@ -1248,6 +1327,9 @@ async function exportFinalChanges(
       try {
         result = await adapter.scan(scanKnown);
       } catch (error) {
+        if (error instanceof WorkspaceDatabaseRecoveryRequiredError) {
+          throw error;
+        }
         // One failing adapter must not abort the whole shutdown export, but an
         // incoming write of that kind cannot safely follow an unknown final
         // local observation in the same helper run.

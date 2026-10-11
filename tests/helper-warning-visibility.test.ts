@@ -53,7 +53,9 @@ function droppedBackupWarning(): string {
 function helperResult(overrides: Partial<HelperResult> = {}): HelperResult {
   return {
     requestId: "11111111-1111-4111-8111-111111111111",
+    mode: "final-export",
     success: true,
+    startedAt: new Date(T0 - 1_000).toISOString(),
     completedAt: new Date(T0).toISOString(),
     applied: [],
     skipped: [],
@@ -90,10 +92,12 @@ describe("helper-reported warnings reach the user", () => {
       "Skipped agent blob enrichment for chat/empty-state-draft: Chat snapshot composer ID is invalid..",
     ];
     let sequence = 0;
-    const consume = async (overrides: Partial<HelperResult>, atStartup: boolean) => {
-      const requestId = `11111111-1111-4111-8111-${String(++sequence).padStart(12, "0")}`;
-      const result = helperResult({ requestId, mode: "final-export", ...overrides });
-      await writeFile(join(extensionStorage, `helper-result-${requestId}.json`), JSON.stringify(result));
+    const consume = async (overrides: Partial<HelperResult> | Partial<HelperResult>[], atStartup: boolean) => {
+      for (const entry of Array.isArray(overrides) ? overrides : [overrides]) {
+        const requestId = `11111111-1111-4111-8111-${String(++sequence).padStart(12, "0")}`;
+        const result = helperResult({ requestId, ...entry });
+        await writeFile(join(extensionStorage, `helper-result-${requestId}.json`), JSON.stringify(result));
+      }
       await manager.consumeHelperResults({ atStartup });
       manager.updateStatus(repository);
       expect(await readdir(extensionStorage)).toEqual([]);
@@ -121,6 +125,13 @@ describe("helper-reported warnings reach the user", () => {
     await consume({ warnings: [DROPPED_BACKUP], skipped: [DROPPED_BACKUP] }, true);
     expect(registry.standingFor(HELPER_WARNING_SOURCE)).toHaveLength(1);
     expect(status.setStatus).toHaveBeenLastCalledWith("partial", expect.stringContaining("1 warning(s)"));
+
+    await consume([
+      { warnings: [DROPPED_BACKUP], completedAt: new Date(T0 + 1_000).toISOString() },
+      { warnings: [], startedAt: new Date(T0 + 2_000).toISOString(), completedAt: new Date(T0 + 3_000).toISOString() },
+    ], true);
+    expect(registry.standingFor(HELPER_WARNING_SOURCE)).toEqual([]);
+    expect(status.setStatus).toHaveBeenLastCalledWith("up-to-date", undefined);
   });
 
   it("turns a skipped-resource warning into a standing warning and a non-green status", () => {
@@ -244,6 +255,96 @@ describe("helper-reported warnings reach the user", () => {
       DROPPED_BACKUP,
       "git push skipped: no upstream",
     ]);
+  });
+
+  it.each([false, true])("uses completed run chronology independently of file order (reversed=%s)", (reversed) => {
+    const results = [
+      helperResult({ warnings: [DROPPED_BACKUP] }),
+      helperResult({ warnings: [], startedAt: new Date(T0 + 1_000).toISOString(), completedAt: new Date(T0 + 2_000).toISOString() }),
+    ];
+    expect(helperWarningObservation(reversed ? results.reverse() : results).get(HELPER_WARNING_SOURCE)).toEqual([]);
+  });
+
+  it("replaces earlier observations while retaining warnings from newer failed runs", () => {
+    const observation = helperWarningObservation([
+      helperResult({ warnings: [DROPPED_BACKUP] }),
+      helperResult({ warnings: ["still incomplete"], startedAt: new Date(T0 + 1_000).toISOString(), completedAt: new Date(T0 + 2_000).toISOString() }),
+      helperResult({ success: false, error: "read failed", warnings: ["new read failure"], startedAt: new Date(T0 + 3_000).toISOString(), completedAt: new Date(T0 + 4_000).toISOString() }),
+    ]);
+    expect(observation.get(HELPER_WARNING_SOURCE)).toEqual(["still incomplete", "new read failure"]);
+  });
+
+  it.each([
+    { success: false, error: "failed" },
+    { interrupted: true },
+    { error: "Cursor was reopened before offline changes could be applied" },
+    { skipped: ["Another shutdown finalizer is already active."] },
+    { skipped: ["Final export was superseded."] },
+  ])("retains export warnings after an incomplete later result %j", (incomplete) => {
+    const result = helperResult({
+      warnings: [], startedAt: new Date(T0 + 1_000).toISOString(), completedAt: new Date(T0 + 2_000).toISOString(), ...incomplete,
+    });
+    expect(helperWarningObservation([helperResult({ warnings: [DROPPED_BACKUP] }), result]).get(HELPER_WARNING_SOURCE)).toEqual([DROPPED_BACKUP]);
+    expect(helperWarningObservation([result]).size).toBe(0);
+  });
+
+  it.each(["apply-and-restart", "restore-backup", "verify-live"] as const)("keeps export warnings when a later %s result succeeds", (mode) => {
+    const result = helperResult({
+      mode, warnings: [], startedAt: new Date(T0 + 1_000).toISOString(), completedAt: new Date(T0 + 2_000).toISOString(),
+    });
+    expect(helperWarningObservation([helperResult({ warnings: [DROPPED_BACKUP] }), result]).get(HELPER_WARNING_SOURCE)).toEqual([DROPPED_BACKUP]);
+    if (mode !== "apply-and-restart") expect(helperWarningObservation([result]).size).toBe(0);
+  });
+
+  it("allows a complete apply run to supersede only earlier apply warnings", () => {
+    const observation = helperWarningObservation([
+      helperResult({ mode: "apply-and-restart", warnings: ["old apply failure"] }),
+      helperResult({ warnings: [DROPPED_BACKUP] }),
+      helperResult({ mode: "apply-and-restart", warnings: [], startedAt: new Date(T0 + 1_000).toISOString(), completedAt: new Date(T0 + 2_000).toISOString() }),
+    ]);
+    expect(observation.get(HELPER_WARNING_SOURCE)).toEqual([DROPPED_BACKUP]);
+  });
+
+  it("keeps a legacy result whose warning scope is unknown", () => {
+    const legacy = helperResult({ warnings: [DROPPED_BACKUP] });
+    delete legacy.mode;
+    const clean = helperResult({ warnings: [], startedAt: new Date(T0 + 1_000).toISOString(), completedAt: new Date(T0 + 2_000).toISOString() });
+    expect(helperWarningObservation([legacy, clean]).get(HELPER_WARNING_SOURCE)).toEqual([DROPPED_BACKUP]);
+    delete clean.mode;
+    expect(helperWarningObservation([clean]).size).toBe(0);
+  });
+
+  it.each([
+    { startedAt: "invalid" },
+    { completedAt: "invalid" },
+    { completedAt: "2026-02-30T00:00:00.000Z" },
+    { completedAt: "2026-07-25T00:00:02Z" },
+    { startedAt: new Date(T0 + 3_000).toISOString(), completedAt: new Date(T0 + 2_000).toISOString() },
+  ])("preserves both directions when timing is invalid %j", (timing) => {
+    const oldWarning = helperResult({ warnings: [DROPPED_BACKUP], ...timing });
+    const laterClean = helperResult({ warnings: [], startedAt: new Date(T0 + 1_000).toISOString(), completedAt: new Date(T0 + 2_000).toISOString() });
+    expect(helperWarningObservation([oldWarning, laterClean]).get(HELPER_WARNING_SOURCE)).toEqual([DROPPED_BACKUP]);
+    const invalidClean = helperResult({ ...laterClean, ...timing });
+    expect(helperWarningObservation([helperResult({ warnings: [DROPPED_BACKUP] }), invalidClean]).get(HELPER_WARNING_SOURCE)).toEqual([DROPPED_BACKUP]);
+    expect(helperWarningObservation([invalidClean]).size).toBe(0);
+  });
+
+  it("retains missing run timing and equal completion timestamps", () => {
+    const oldWarning = helperResult({ warnings: [DROPPED_BACKUP] });
+    delete oldWarning.startedAt;
+    const laterClean = helperResult({ warnings: [], startedAt: new Date(T0 + 1_000).toISOString(), completedAt: new Date(T0 + 2_000).toISOString() });
+    expect(helperWarningObservation([oldWarning, laterClean]).get(HELPER_WARNING_SOURCE)).toEqual([DROPPED_BACKUP]);
+    delete laterClean.startedAt;
+    expect(helperWarningObservation([laterClean]).size).toBe(0);
+    expect(helperWarningObservation([helperResult({ warnings: [DROPPED_BACKUP] }), helperResult({ warnings: [] })]).get(HELPER_WARNING_SOURCE)).toEqual([DROPPED_BACKUP]);
+  });
+
+  it("never removes previously standing warnings during mid-session observation", () => {
+    const observation = helperWarningObservation([
+      helperResult({ warnings: [DROPPED_BACKUP] }),
+      helperResult({ warnings: [], startedAt: new Date(T0 + 1_000).toISOString(), completedAt: new Date(T0 + 2_000).toISOString() }),
+    ], [DROPPED_BACKUP, "separate warning"]);
+    expect(observation.get(HELPER_WARNING_SOURCE)).toEqual([DROPPED_BACKUP, "separate warning"]);
   });
 
   it("reports a helper warning as publish-blocking in diagnostics", () => {

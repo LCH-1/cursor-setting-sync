@@ -63,6 +63,8 @@ Install **Cursor Setting Sync** from the Extensions view, then run the single Co
 - On additional PCs, file resources apply automatically when safe. Database and workspace-storage changes apply through the shutdown helper after all Cursor windows close normally; use **Manage** → **Sync & Apply Now** only when you want to synchronize immediately and apply any resulting database queue. Cursor stays open when there is no offline work. Incoming workspace storage resolves automatically only by the same ID, a unique exact normalized URI, or a previously confirmed mapping; an ambiguous workspace is deferred without interrupting conversations or other resources.
 - Before setup, the status bar opens the **Repository & Devices…** → **Setup or Reconfigure This PC…** flow inside **Manage**. Nothing is synchronized until a repository is configured.
 
+The shutdown helper automatically repairs a verified workspace database index fault when every original row can be preserved, including disjoint editor memento fields. It saves the complete original file bundle first and resumes interrupted recovery before synchronizing. Use the normal shutdown flow or **Sync & Apply Now**; no archive extraction or terminal command is needed. Unreadable data, conflicting fields, changed files, or an unverified workspace identity remain protected and are reported.
+
 Pick a transport below, and check the [Storage options](#storage-options) table for provider-specific notes.
 
 ### Transport A — shared folder (OneDrive · Dropbox · Google Drive · Syncthing · local)

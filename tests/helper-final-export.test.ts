@@ -36,7 +36,7 @@ import { EventReconciler } from "../src/protocol/reconciler";
 import { SyncRepository } from "../src/protocol/repository";
 import { applyGlobalDatabaseChanges, restoreDatabaseBackup } from "../src/helper/database";
 import { migrateOfflineChatTips } from "../src/helper/chatMigration";
-import { WorkspaceStorageAdapter, workspaceStorageResourceId } from "../src/resources/workspaceStorage";
+import { WorkspaceStorageAdapter, WorkspaceDatabaseRecoveryRequiredError, workspaceStorageResourceId } from "../src/resources/workspaceStorage";
 import { mergeOfflineChatConflicts } from "../src/helper/chatConflictMerge";
 import { mergeChatSnapshotBuffers } from "../src/chat/chatMerge";
 import { enrichCurrentChatTipsFromLiveDatabase } from "../src/chat/enrichment";
@@ -1988,6 +1988,22 @@ interface Fixture {
 }
 
 describe("offline workspace settlement after the final local export", () => {
+  it("aborts export when a workspace recovery requires completion instead of converting it to a scan warning", async () => {
+    const fixture = await createWorkspaceFinalExportFixture();
+    const failure = new WorkspaceDatabaseRecoveryRequiredError("Original workspace restoration still requires journal recovery.");
+    const before = await readFile(fixture.databasePath);
+    const head = fixture.repository.state.ownStreamHead;
+    const scan = vi.spyOn(WorkspaceStorageAdapter.prototype, "scan").mockRejectedValue(failure);
+    try {
+      await expect(helperMainTesting.exportFinalChanges(fixture.request, fixture.repository,
+        () => {}, "workspace-storage", async () => {})).rejects.toBe(failure);
+      expect(await readFile(fixture.databasePath)).toEqual(before);
+      expect(fixture.repository.state.ownStreamHead).toBe(head);
+    } finally {
+      scan.mockRestore();
+    }
+  });
+
   it.each(["settled", "protected", "incomplete", "disabled", "reopened"] as const)("preserves the latest local rows and settles the fork in this shutdown (%s)", async mode => {
     const fixture = await createWorkspaceFinalExportFixture();
     const { databasePath, resourceId, base } = fixture;

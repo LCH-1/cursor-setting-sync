@@ -72,6 +72,24 @@ interface WorkspacePageMetadataMemo {
   metadata: WorkspacePageMetadata;
 }
 
+export interface WorkspaceDatabaseRecoveryCandidate {
+  path: string;
+  actualWorkspaceId: string;
+  actualRelativePath: string;
+  resourceId: string;
+  workspaceUri: string | null;
+}
+
+export interface WorkspaceDatabaseRecoveryResult {
+  retry: boolean;
+  notice?: string;
+  reason?: string;
+}
+
+export class WorkspaceDatabaseRecoveryRequiredError extends Error {
+  override name = "WorkspaceDatabaseRecoveryRequiredError";
+}
+
 const workspacePageMetadataMemo = new Map<
   string,
   WorkspacePageMetadataMemo
@@ -94,6 +112,9 @@ export interface WorkspaceStorageAdapterOptions {
   onWorkspaceEnumerate?: (workspaceId: string) => void;
   onEnumerationWork?: (path: string) => void;
   forceVerificationResourceIds?: ReadonlySet<string>;
+  recoverDatabase?: (
+    candidate: WorkspaceDatabaseRecoveryCandidate,
+  ) => Promise<WorkspaceDatabaseRecoveryResult>;
 }
 
 export class WorkspaceStorageAdapter implements ResourceAdapter {
@@ -124,6 +145,8 @@ export class WorkspaceStorageAdapter implements ResourceAdapter {
   private enumerationActive = false;
   private nextEnumerationAt = 0;
   private progressRevision = 0;
+  private readonly repairAttemptedGenerations = new Map<string, string>();
+  private repairInspectedPhysicalBytes = 0;
 
   constructor(
     private readonly paths: CursorPaths,
@@ -194,6 +217,7 @@ export class WorkspaceStorageAdapter implements ResourceAdapter {
   async scan(known: Record<string, LocalProjection>): Promise<ResourceScanResult> {
     const snapshots: ResourceSnapshot[] = [];
     const warnings: string[] = [];
+    const repairNotices: string[] = [];
     // Workspace identity is loaded only for workspace IDs in this bounded
     // path page. An unreadable workspace.json is unknown, never folderless.
     const workspaceMetadata = new Map<string, WorkspacePageMetadata>();
@@ -465,21 +489,50 @@ export class WorkspaceStorageAdapter implements ResourceAdapter {
         if (database) {
           this.options.onFileRead?.(candidate.path);
         }
-        const captured = database
-          ? await snapshotWorkspaceDatabase(
+        const capture = (): ReturnType<typeof snapshotWorkspaceDatabase> => database
+          ? snapshotWorkspaceDatabase(
               candidate.path,
               candidate.canonicalRelativePath.split("/")[0] ?? "",
               candidate.actualWorkspaceId,
               resourceLimit,
               WORKSPACE_DATABASE_MAX_FILE_BYTES,
             )
-          : await readStableFile(
+          : readStableFile(
               this.paths.workspaceStorageRoot,
               candidate.actualRelativePath,
               candidate.path,
               resourceLimit,
               () => this.options.onFileRead?.(candidate.path),
             );
+        let captured: Awaited<ReturnType<typeof snapshotWorkspaceDatabase>>;
+        try {
+          captured = await capture();
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          if (!database || this.imagesOnly || this.options.recoverDatabase === undefined ||
+            !message.startsWith("SQLite quick_check failed:") || observedIdentity === null ||
+            this.repairAttemptedGenerations.get(resourceId) === observedIdentity ||
+            this.repairAttemptedGenerations.size >= 8 ||
+            this.repairInspectedPhysicalBytes + observedDatabasePhysicalBytes > WORKSPACE_DATABASE_MAX_FILE_BYTES) {
+            throw error;
+          }
+          this.repairAttemptedGenerations.set(resourceId, observedIdentity);
+          this.repairInspectedPhysicalBytes += observedDatabasePhysicalBytes;
+          const recovery = await this.options.recoverDatabase({
+            path: candidate.path,
+            actualWorkspaceId: candidate.actualWorkspaceId,
+            actualRelativePath: candidate.actualRelativePath,
+            resourceId,
+            workspaceUri: candidate.workspaceUri,
+          });
+          if (!recovery.retry) {
+            throw new Error(`${message}${recovery.reason === undefined ? "" : `; automatic recovery deferred: ${recovery.reason}`}`, { cause: error });
+          }
+          captured = await capture();
+          if (recovery.notice !== undefined) {
+            repairNotices.push(recovery.notice);
+          }
+        }
         warnings.push(
           ...captured.warnings.map(
             (warning) => `${candidate.canonicalRelativePath}: ${warning}`,
@@ -511,6 +564,9 @@ export class WorkspaceStorageAdapter implements ResourceAdapter {
         this.failedCandidates.delete(resourceId);
         this.progressRevision += 1;
       } catch (error) {
+        if (error instanceof WorkspaceDatabaseRecoveryRequiredError) {
+          throw error;
+        }
         if (
           observedIdentity !== null &&
           isWorkspaceSnapshotPolicyLimitError(error)
@@ -592,7 +648,7 @@ export class WorkspaceStorageAdapter implements ResourceAdapter {
       );
     }
 
-    const notices: string[] = [];
+    const notices: string[] = [...repairNotices];
     if (folderless.size > 0) {
       notices.push(
         `${folderless.size} workspaceStorage director(ies) belong to windows with no folder open and are no longer backed up: ${[

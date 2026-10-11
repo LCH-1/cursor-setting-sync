@@ -10036,11 +10036,10 @@ export function lockSkipResumedLine(
  * green check mark, which is quieter than the hard failure that guard replaced:
  * the same workspace database was dropped on every shutdown, indefinitely.
  *
- * Returns an empty map — meaning "this source did not run, leave its bucket
- * alone" — when no result in the batch reports warnings in the structured
- * field. Results written by helpers older than 0.0.5 have no such field, and
- * their `skipped` list mixes real problems with routine entries, so guessing
- * would either invent warnings or clear standing ones that are still true.
+ * Only a complete full run can supersede earlier warnings from the same mode.
+ * Unknown timing, other scopes and incomplete runs cannot attest that a
+ * warning cleared. Older helpers have no structured warnings field, and
+ * guessing from their mixed skipped entries would hide real failures.
  */
 export function helperWarningObservation(
   results: readonly HelperResult[],
@@ -10055,19 +10054,53 @@ export function helperWarningObservation(
   if (reported.length === 0) {
     return new Map();
   }
-  // One bucket for the whole batch: a later helper run reporting no warnings
-  // is exactly what clears an earlier run's standing warning.
+  const timed = reported.map((result) => ({
+    result,
+    completedAt: helperWarningCompletionTime(result),
+  }));
+  const latestCompleteByMode = new Map<HelperRequest["mode"], number>();
+  for (const { result, completedAt } of timed) {
+    if (completedAt === null ||
+      (result.mode !== "final-export" && result.mode !== "apply-and-restart") ||
+      !result.success || result.error !== null || isInterruptedResult(result) ||
+      result.skipped.includes("Another shutdown finalizer is already active.") ||
+      result.skipped.includes("Final export was superseded.")) {
+      continue;
+    }
+    latestCompleteByMode.set(
+      result.mode,
+      Math.max(completedAt, latestCompleteByMode.get(result.mode) ?? completedAt),
+    );
+  }
+  const warnings = [...new Set([
+    ...alsoStanding,
+    ...timed.flatMap(({ result, completedAt }) => {
+      const latest = result.mode === undefined ? undefined : latestCompleteByMode.get(result.mode);
+      return completedAt !== null && latest !== undefined && completedAt < latest
+        ? []
+        : result.warnings ?? [];
+    }),
+  ])];
+  if (warnings.length === 0 && latestCompleteByMode.size === 0) {
+    return new Map();
+  }
   return new Map([
-    [
-      HELPER_WARNING_SOURCE,
-      [
-        ...new Set([
-          ...alsoStanding,
-          ...reported.flatMap((result) => result.warnings ?? []),
-        ]),
-      ],
-    ],
+    [HELPER_WARNING_SOURCE, warnings],
   ]);
+}
+
+function helperWarningCompletionTime(result: HelperResult): number | null {
+  if (typeof result.startedAt !== "string" || typeof result.completedAt !== "string") {
+    return null;
+  }
+  const startedAt = Date.parse(result.startedAt);
+  const completedAt = Date.parse(result.completedAt);
+  if (!Number.isFinite(startedAt) || !Number.isFinite(completedAt) || startedAt > completedAt ||
+    new Date(startedAt).toISOString() !== result.startedAt ||
+    new Date(completedAt).toISOString() !== result.completedAt) {
+    return null;
+  }
+  return completedAt;
 }
 
 /**
