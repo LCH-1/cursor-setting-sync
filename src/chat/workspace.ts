@@ -1,6 +1,8 @@
 import { basename, join } from "node:path";
 import { createHash } from "node:crypto";
 import { readdir, stat } from "node:fs/promises";
+import { TextDecoder } from "node:util";
+import { parseTree, type ParseError } from "jsonc-parser";
 import type { CursorPaths } from "../platform/paths";
 import {
   assertSafeIdentifier,
@@ -574,28 +576,40 @@ function remoteHostFromDescriptor(encoded: string): string | null {
     rememberRemoteHostDescriptor(memoKey, null);
     return null;
   }
-  let parsed: unknown;
+  let descriptor: string;
   try {
-    parsed = JSON.parse(bytes.toString("utf8"));
+    descriptor = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
   } catch {
     rememberRemoteHostDescriptor(memoKey, null);
     return null;
   }
-  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+  if (!Buffer.from(descriptor, "utf8").equals(bytes)) {
     rememberRemoteHostDescriptor(memoKey, null);
     return null;
   }
+  const errors: ParseError[] = [];
+  const parsed = parseTree(descriptor, errors, {
+    disallowComments: true,
+    allowTrailingComma: false,
+  });
+  const property = parsed?.children?.[0];
+  const name: unknown = property?.children?.[0]?.value;
+  const hostName: unknown = property?.children?.[1]?.value;
   // Only the exact legacy shape observed alongside the plain SSH alias is
   // equivalent. Dropping a port, user, or any future connection field could
   // map recovery plaintext onto a different SSH endpoint.
   if (
-    Object.keys(parsed).length !== 1 ||
-    !Object.hasOwn(parsed, "hostName")
+    errors.length !== 0 ||
+    parsed?.type !== "object" ||
+    parsed.children?.length !== 1 ||
+    property?.type !== "property" ||
+    property.children?.length !== 2 ||
+    name !== "hostName" ||
+    property.children[1]?.type !== "string"
   ) {
     rememberRemoteHostDescriptor(memoKey, null);
     return null;
   }
-  const hostName = (parsed as { hostName?: unknown }).hostName;
   const result =
     typeof hostName === "string" &&
     /^[A-Za-z0-9._-]{1,255}$/u.test(hostName)

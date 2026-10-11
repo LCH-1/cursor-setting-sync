@@ -11,6 +11,8 @@ import {
   noteLockSkip,
   pendingDatabaseChangesBlockMaintenance,
   pendingRestartDetail,
+  INCOMPLETE_CHAT_CONTINUATION_BLOCK_REASON,
+  WORKSPACE_MAPPING_BLOCK_REASON,
   type LockSkipState,
 } from "../src/sync/manager";
 import {
@@ -164,6 +166,41 @@ describe("the queued-changes status detail", () => {
     ]);
     expect(detail).toContain("2 change(s)");
     expect(detail).toContain("1 change(s) are deferred: Created by a newer Cursor.");
+  });
+
+  it("shows both remaining requirements after the ready workspace repairs finish", () => {
+    const deferred = [
+      ...pending("workspace-storage", 1).map(change => ({ ...change, blockedReason: WORKSPACE_MAPPING_BLOCK_REASON })),
+      ...pending("chat", 1).map(change => ({ ...change, blockedReason: INCOMPLETE_CHAT_CONTINUATION_BLOCK_REASON })),
+    ];
+    const excluded = pending("workspace-storage", 233).map(change => ({ ...change, blockedReason: EXCLUDED_WORKSPACE_REASON }));
+    const before = structuredClone([...deferred, ...excluded]);
+    const detail = pendingRestartDetail(before, true);
+
+    expect(detail).toContain("2 change(s) are deferred:");
+    expect(detail).toContain(`1 (1 workspace-storage): ${WORKSPACE_MAPPING_BLOCK_REASON}`);
+    expect(detail).toContain(`1 (1 chat): ${INCOMPLETE_CHAT_CONTINUATION_BLOCK_REASON}`);
+    expect(detail).toContain("233 change(s) are excluded");
+    expect(detail).not.toContain("are queued");
+    expect(detail).not.toContain("the next time you close Cursor");
+    expect(before).toEqual([...deferred, ...excluded]);
+  });
+
+  it("counts every kind under a shared deferral without hiding a separate unknown reason", () => {
+    const compatibilityReason = "Created by newer Cursor 3.99; update the local installation.";
+    const unknownReason = "The authenticated resource could not be read; retain its queued version.";
+    const changes = [
+      ...pending("workspace-storage", 2).map(change => ({ ...change, blockedReason: compatibilityReason })),
+      ...pending("chat", 1).map(change => ({ ...change, blockedReason: compatibilityReason })),
+      ...pending("extension", 1).map(change => ({ ...change, blockedReason: unknownReason })),
+    ];
+    const detail = pendingRestartDetail(changes, true);
+
+    expect(detail).toContain("4 change(s) are deferred:");
+    expect(detail).toContain(`3 (2 workspace-storage, 1 chat): ${compatibilityReason}`);
+    expect(detail).toContain(`1 (1 extension): ${unknownReason}`);
+    expect(pendingRestartDetail([...changes].reverse(), true)).toBe(detail);
+    expect(detail).not.toContain("the next time you close Cursor");
   });
 
   it("counts a standing exclusion apart from something that is waiting", () => {

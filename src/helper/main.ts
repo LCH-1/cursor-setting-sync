@@ -17,6 +17,7 @@ import {
   MAX_HELPER_APPLY_WORK_BYTES,
   MAX_HELPER_SINGLE_CHAT_BYTES,
   RESTART_TO_APPLY_TITLE,
+  BACKUP_DIRECTORY,
 } from "../constants";
 import { GLOBAL_DATABASE_KINDS } from "../types";
 import { crossVersionChatBlockReason, chatCompatibilityFieldObserver, requiresCrossVersionInspection, isVersionCompatibilityBlock, chatCompatibilityTargetFingerprint, type ChatCompatibilityTarget } from "../chat/dataCompatibility";
@@ -154,6 +155,7 @@ interface CollectedBackups {
   applied: string[];
   skipped: string[];
   warnings: string[];
+  preserveChatBackups?: boolean;
 }
 
 class CursorExitTimeoutError extends Error {
@@ -307,6 +309,7 @@ async function run(): Promise<void> {
             validate: validateDatabaseFile,
             beforeWork: ensureCursorStillClosed,
             heartbeat: () => lock.refresh(),
+            ...(collected.preserveChatBackups === true ? { preserveTargets: [request.paths.globalDatabase] } : {}),
           });
           const retained = new Map(maintenance.backups.map(backup => [backup.backupPath, backup]));
           for (const backup of result.backups ?? []) {
@@ -320,6 +323,7 @@ async function run(): Promise<void> {
           result.warnings = [...(result.warnings ?? []), `Backup compression was deferred; existing recovery files were preserved: ${error instanceof Error ? error.message : String(error)}`];
         }
       }
+      if (result.success) await ensureCursorStillClosed();
       result.completedAt = new Date().toISOString();
       await writeResult(request, result);
       if (request.restart && result.success) {
@@ -429,6 +433,7 @@ async function executeRequest(
       );
     }
   };
+  collected.preserveChatBackups = needsManagedChatBackupRecovery(request, repository);
   // A restore the user confirmed but whose helper has not run yet names a
   // backup file as its source; an apply interleaving before it must not let
   // retention evict that file, or the restore fails on a source this
@@ -439,11 +444,12 @@ async function executeRequest(
   const recoveryBackupPaths = collected.backups.map(
     (backup) => backup.backupPath,
   );
+  let chatRecoveryBackupPaths: string[] = [];
   const priorBackupPaths = (): string[] =>
     priorApplyBackupPaths(
       collected,
       recoveryBackupPaths,
-      pendingRestoreSources,
+      [...pendingRestoreSources, ...chatRecoveryBackupPaths],
       request.paths.globalDatabase,
     );
 
@@ -486,6 +492,19 @@ async function executeRequest(
   let exported = await exportFinalChanges(request, repository, heartbeat, false, ensureExclusiveAccess);
   exported = await settleOfflineChatChanges(request, repository, exported, ensureExclusiveAccess, heartbeat);
   exported = await settleOfflineWorkspaceChanges(request, repository, exported, ensureExclusiveAccess, heartbeat);
+  collected.preserveChatBackups = needsManagedChatBackupRecovery(request, repository);
+  if (collected.preserveChatBackups) {
+    // Keep uninspected recovery sources across both pre-apply retention and
+    // archive consolidation while complete-only migration is still deferred.
+    const backupRoot = join(request.storageRoot, BACKUP_DIRECTORY);
+    try {
+      chatRecoveryBackupPaths = (await readdir(backupRoot, { withFileTypes: true }))
+        .filter(entry => entry.isFile() && /\.(?:vscdb|db)(?:\.gz)?$/.test(entry.name))
+        .map(entry => join(backupRoot, entry.name));
+    } catch (error) {
+      if (!isMissingPathError(error)) throw error;
+    }
+  }
   // Everything that means a resource did NOT reach the repository: a git
   // transport failure, an adapter that threw during the shutdown scan, or a
   // snapshot dropped for exceeding the payload limit. These are reported apart
@@ -742,6 +761,11 @@ async function settleOfflineChatChanges(
     exported.notices.push("Some chat updates still need merge or final verification. They remain queued for the next shutdown apply.");
   }
   return exported;
+}
+
+function needsManagedChatBackupRecovery(request: HelperRequest, repository: SyncRepository): boolean {
+  return request.syncOptions.syncChat && Object.entries(repository.state.tips).some(([resourceId, tips]) =>
+    tips.some(tip => buildChatTipEnrichmentCandidateIndex({ [resourceId]: [tip] }).length > 0));
 }
 
 async function settleOfflineWorkspaceChanges(

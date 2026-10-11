@@ -918,9 +918,12 @@ describe("the helper's bounded final chat export", () => {
     });
     expect(interactive.published).toBe(0);
     const before = vi.fn(async () => {});
+    const publish = vi.spyOn(fixture.repository, "publish");
     const migrated = await migrateOfflineChatTips(fixture.repository, fixture.request, before, () => {});
     expect(migrated).toEqual({ published: 1, warnings: [] });
-    expect(before).toHaveBeenCalledOnce();
+    expect(before).toHaveBeenCalled();
+    expect(publish).toHaveBeenCalledOnce();
+    expect(before.mock.invocationCallOrder.at(-1)!).toBeLessThan(publish.mock.invocationCallOrder[0]!);
     const tip = fixture.repository.state.tips[`chat/${id}`]![0]!;
     expect(tip.payload!.plainBytes).toBeGreaterThan(MAX_HELPER_APPLY_WORK_BYTES);
     expect(tip.metadata).toMatchObject({ chatSnapshotSchemaVersion: 2, agentKvMissingCount: 0, agentKvEnrichmentAppliesCore: true });

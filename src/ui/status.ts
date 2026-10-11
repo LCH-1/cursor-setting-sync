@@ -12,6 +12,7 @@ export type SyncStatus =
   | "up-to-date"
   | "partial"
   | "pending-restart"
+  | "deferred"
   | "conflict"
   | "error";
 
@@ -36,7 +37,7 @@ export class StatusController implements vscode.Disposable {
     this.item.backgroundColor =
       status === "error"
         ? new vscode.ThemeColor("statusBarItem.errorBackground")
-        : status === "conflict" || status === "partial"
+        : status === "conflict" || status === "partial" || status === "deferred"
           ? new vscode.ThemeColor("statusBarItem.warningBackground")
           : undefined;
   }
@@ -127,6 +128,13 @@ function statusPresentation(status: SyncStatus): {
           "Changes from another device are waiting to be written. They apply automatically after every Cursor window closes. " +
           `To apply them immediately, open "${RESTART_TO_APPLY_TITLE}". Clicking here opens diagnostics.`,
         command: managementAction("diagnostics", "Show queued changes"),
+      };
+    case "deferred":
+      return {
+        text: "$(debug-pause) Cursor Setting Sync: Deferred",
+        tooltip:
+          "Incoming changes are deferred. Open diagnostics for the reason and required action for each change.",
+        command: managementAction("diagnostics", "Show deferred changes"),
       };
     case "conflict":
       return {

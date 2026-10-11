@@ -275,6 +275,9 @@ export class HelperLauncher {
       changes,
       workspaceMappings,
       syncOptions,
+      ...(syncOptions.managedChatBackups === undefined
+        ? {}
+        : { managedChatBackups: syncOptions.managedChatBackups }),
     };
   }
 

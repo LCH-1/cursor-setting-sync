@@ -1,6 +1,6 @@
 import { execFile, execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync, backup } from "node:sqlite";
@@ -17,6 +17,9 @@ import type { HelperChange, HelperRequest, HelperResult } from "../src/helper/ty
 import type { ResourceSnapshot } from "../src/types";
 import type { CursorPaths } from "../src/platform/paths";
 import { parseCursorProcessIds } from "../src/platform/compatibility";
+import { INCOMPLETE_CHAT_CONTINUATION_BLOCK_REASON } from "../src/sync/chatContinuationPolicy";
+import { buildChatTipEnrichmentCandidateIndex } from "../src/chat/enrichment";
+import { extractCursorSchema, findCursorSchemaGaps, validateCursorSnapshot, type CursorSchemaSnapshot } from "../src/monitor/cursorSchema";
 
 /**
  * Drives the built `dist/helper.js` the way the extension does - a request file
@@ -184,6 +187,233 @@ describe.skipIf(!existsSync(HELPER))("live helper, end to end", () => {
 });
 
 describeBuilt("the offline helper, end to end", () => {
+  it.each(["incomplete", "complete"] as const)("preserves uninspected chat backups through global apply and archive maintenance until the authenticated continuation is complete (%s)", async mode => {
+    const f = await createFixture();
+    await createSupportedCursorInstallation(f);
+    const blobs = ["first original continuation", "second original continuation"].map(text => {
+      const bytes = Buffer.from(text);
+      return { bytes, id: sha256(bytes) };
+    });
+    const source = {
+      ...chatSnapshot(),
+      bubbles: blobs.map(({ id }, index) => ({
+        key: `bubbleId:${COMPOSER}:source-${index}`,
+        valueBase64: Buffer.from(JSON.stringify({
+          conversationState: `~${Buffer.concat([Buffer.from([10, 32]), Buffer.from(id, "hex")]).toString("base64")}`,
+        })).toString("base64"),
+        valueType: "text" as const,
+      })),
+      agentKv: { blobs: [], referencedIds: blobs.map(blob => blob.id).sort(), missingIds: blobs.map(blob => blob.id).sort() },
+    };
+    const sourceContent = canonicalBytes(source);
+    const resourceId = `chat/${COMPOSER}`;
+    const readyId = "55555555-aaaa-4aaa-8aaa-111111111111";
+    const ready = chatSnapshot(readyId);
+    const readyContent = canonicalBytes(ready);
+    await f.repository.publish([{
+      resourceId, kind: "chat", content: sourceContent, semanticHash: sha256(sourceContent), parents: [],
+      metadata: { composerId: COMPOSER, workspaceId: null, bubbleCount: source.bubbles.length,
+        chatSnapshotSchemaVersion: 2, chatCoreHash: portableChatCoreHash(source),
+        agentKvBlobCount: 0, agentKvReferencedCount: 2, agentKvMissingCount: 2 },
+    }, {
+      resourceId: `chat/${readyId}`, kind: "chat", content: readyContent, semanticHash: sha256(readyContent), parents: [],
+      metadata: { composerId: readyId, workspaceId: null, bubbleCount: 0, chatSnapshotSchemaVersion: 2,
+        chatCoreHash: portableChatCoreHash(ready), agentKvBlobCount: 0, agentKvReferencedCount: 0, agentKvMissingCount: 0 },
+    }], []);
+    new EventReconciler().reconcile(await f.repository.listEvents(), f.repository.state, null);
+    const sourceTip = structuredClone(f.repository.state.tips[resourceId]![0]!);
+    const readyTip = f.repository.state.tips[`chat/${readyId}`]![0]!;
+    const sourcePending = { resourceId, kind: "chat" as const, eventHash: sourceTip.eventHash,
+      changeIndex: sourceTip.changeIndex, blockedReason: INCOMPLETE_CHAT_CONTINUATION_BLOCK_REASON };
+    f.repository.state.pendingDatabaseChanges = [sourcePending, {
+      resourceId: `chat/${readyId}`, kind: "chat", eventHash: readyTip.eventHash, changeIndex: readyTip.changeIndex,
+    }];
+    f.request.changes = [{ ...sourceTip, resourceId }, { ...readyTip, resourceId: `chat/${readyId}` }];
+    const backupRoot = join(f.request.storageRoot, "backups");
+    await mkdir(backupRoot, { recursive: true });
+    const oldBackup = join(backupRoot, "state-original.vscdb");
+    const recentBackup = join(backupRoot, "state-recent.vscdb");
+    const current = new DatabaseSync(f.databasePath, { readOnly: true });
+    try {
+      await backup(current, oldBackup, { rate: 100 });
+      await backup(current, recentBackup, { rate: 100 });
+    } finally { current.close(); }
+    const original = new DatabaseSync(oldBackup);
+    try {
+      for (const blob of blobs.slice(0, mode === "complete" ? 2 : 1)) {
+        original.prepare("INSERT INTO cursorDiskKV VALUES (?,?)").run(`agentKv:blob:${blob.id}`, blob.bytes);
+      }
+    } finally { original.close(); }
+    const oldBytes = await readFile(oldBackup);
+    const recentBytes = await readFile(recentBackup);
+    const now = Date.now();
+    await utimes(oldBackup, new Date(now), new Date(now - 31 * 24 * 60 * 60_000));
+    await utimes(recentBackup, new Date(now), new Date(now - 24 * 60 * 60_000));
+    const preservedBackups = [{ path: oldBackup, bytes: oldBytes }, { path: recentBackup, bytes: recentBytes }];
+    if (mode === "incomplete") {
+      const intermediateBackup = join(backupRoot, "state-intermediate.vscdb");
+      await writeFile(intermediateBackup, recentBytes);
+      await utimes(intermediateBackup, new Date(now), new Date(now - 2 * 24 * 60 * 60_000));
+      preservedBackups.push({ path: intermediateBackup, bytes: recentBytes });
+    }
+    f.request.managedChatBackups = preservedBackups.map(({ path: backupPath }) => ({
+      backupPath, contract: "global", targetPath: f.databasePath,
+    }));
+    await f.repository.saveState();
+
+    const result = await runHelper(f);
+    expect(result).toMatchObject({ success: true, error: null, warnings: [] });
+    expect(result.applied).toContain(`chat/${readyId}`);
+    expect(result.backupPath).not.toBeNull();
+    expect(result.backupPath).toMatch(/\.vscdb\.gz$/);
+    await withReadableBackup(result.backupPath!, async path => expect(readComposerIds(path)).toEqual([]));
+    await f.repository.refreshState();
+    const restored = new DatabaseSync(f.databasePath, { readOnly: true });
+    try {
+      expect(readComposerIds(f.databasePath)).toContain(readyId);
+      if (mode === "incomplete") {
+        expect(result.applied).not.toContain(resourceId);
+        expect(f.repository.state.tips[resourceId]).toEqual([sourceTip]);
+        expect(f.repository.state.pendingDatabaseChanges).toEqual([sourcePending]);
+        expect(f.repository.state.projections[resourceId]).toBeUndefined();
+        expect(readComposerIds(f.databasePath)).not.toContain(COMPOSER);
+        expect(restored.prepare("SELECT key FROM cursorDiskKV WHERE key LIKE ? OR key LIKE ? OR key LIKE ?")
+          .all(`composerData:${COMPOSER}`, `bubbleId:${COMPOSER}:%`, "agentKv:blob:%")).toEqual([]);
+        for (const { path, bytes } of preservedBackups) expect(await readFile(path)).toEqual(bytes);
+        expect(result.backups).toEqual(expect.arrayContaining(preservedBackups.map(({ path: backupPath }) => ({
+          backupPath, contract: "global", targetPath: f.databasePath,
+        }))));
+      } else {
+        expect(result.applied).toContain(resourceId);
+        expect(f.repository.state.pendingDatabaseChanges).toEqual([]);
+        const repairedTip = f.repository.state.tips[resourceId]![0]!;
+        expect(repairedTip.metadata).toMatchObject({ chatCoreHash: portableChatCoreHash(source),
+          agentKvMissingCount: 0, agentKvBlobCount: 2, agentKvEnrichmentAppliesCore: true });
+        expect(repairedTip.parents).toEqual([sourceTip.versionId]);
+        expect(readComposerIds(f.databasePath)).toContain(COMPOSER);
+        expect(restored.prepare("SELECT value FROM cursorDiskKV WHERE key=?").get(source.composerData.key)?.value)
+          .toBe(Buffer.from(source.composerData.valueBase64, "base64").toString("utf8"));
+        for (const bubble of source.bubbles) {
+          expect(restored.prepare("SELECT value FROM cursorDiskKV WHERE key=?").get(bubble.key)?.value)
+            .toBe(Buffer.from(bubble.valueBase64, "base64").toString("utf8"));
+        }
+        for (const blob of blobs) {
+          const row = restored.prepare("SELECT value FROM cursorDiskKV WHERE key=?").get(`agentKv:blob:${blob.id}`);
+          expect(Buffer.from(row?.value as Uint8Array)).toEqual(blob.bytes);
+        }
+        expect(await pathExists(oldBackup)).toBe(false);
+        expect(await pathExists(`${oldBackup}.gz`)).toBe(false);
+        expect(await pathExists(recentBackup)).toBe(false);
+        expect(await pathExists(`${recentBackup}.gz`)).toBe(false);
+        expect((await readdir(backupRoot)).filter(name => /\.(?:vscdb|db)(?:\.gz)?$/.test(name)))
+          .toEqual([result.backupPath!.split(/[\\/]/).at(-1)]);
+      }
+    } finally { restored.close(); }
+  }, 120_000);
+
+  it("preserves global chat recovery sources during a workspace restore while authenticated incomplete branches remain conflicted", async () => {
+    const f = await createFixture();
+    await createSupportedCursorInstallation(f);
+    const blob = Buffer.from("original continuation waiting in a global backup");
+    const blobId = sha256(blob);
+    const source = {
+      ...chatSnapshot(),
+      bubbles: [{ key: `bubbleId:${COMPOSER}:original`, valueType: "text" as const,
+        valueBase64: Buffer.from(JSON.stringify({ conversationState:
+          `~${Buffer.concat([Buffer.from([10, 32]), Buffer.from(blobId, "hex")]).toString("base64")}`,
+        })).toString("base64") }],
+      agentKv: { blobs: [], referencedIds: [blobId], missingIds: [blobId] },
+    };
+    const resourceId = `chat/${COMPOSER}`;
+    const snapshot = (chat: typeof source): ResourceSnapshot => {
+      const content = canonicalBytes(chat);
+      return { resourceId, kind: "chat", content, semanticHash: sha256(content), parents: [],
+        metadata: { composerId: COMPOSER, workspaceId: null, bubbleCount: 1, chatSnapshotSchemaVersion: 2,
+          chatCoreHash: portableChatCoreHash(chat), agentKvBlobCount: 0, agentKvReferencedCount: 1, agentKvMissingCount: 1 } };
+    };
+    await f.repository.publish([snapshot(source)], []);
+    const peer = await SyncRepository.openWithMasterKey(f.repository.root, join(f.request.storageRoot, "peer"),
+      f.repository.repository, Buffer.from(f.repository.masterKey), f.repository.maxPayloadBytes,
+      { extensionVersion: f.request.extensionVersion, cursorVersion: f.request.expectedCursorVersion,
+        vscodeVersion: f.request.expectedVscodeVersion });
+    try {
+      new EventReconciler().reconcile(await peer.listEvents(), peer.state, null);
+      await peer.publish([snapshot({ ...source, header: { ...source.header, value: '{"name":"independent incomplete branch"}' } })], []);
+    } finally { peer.masterKey.fill(0); }
+    new EventReconciler().reconcile(await f.repository.listEvents(), f.repository.state, null);
+    expect(f.repository.state.tips[resourceId]).toHaveLength(2);
+    expect(f.repository.state.conflicts.some(conflict => conflict.resourceId === resourceId && conflict.resolvedAt === undefined)).toBe(true);
+    expect(buildChatTipEnrichmentCandidateIndex(f.repository.state.tips)).toEqual([]);
+    for (const tip of f.repository.state.tips[resourceId]!) {
+      expect(buildChatTipEnrichmentCandidateIndex({ [resourceId]: [tip] })).toHaveLength(1);
+    }
+    const tipsBefore = structuredClone(f.repository.state.tips[resourceId]);
+    const conflictsBefore = structuredClone(f.repository.state.conflicts);
+    f.repository.state.pendingDatabaseChanges = f.repository.state.tips[resourceId]!.map(tip => ({
+      resourceId, kind: "chat", eventHash: tip.eventHash, changeIndex: tip.changeIndex,
+      blockedReason: INCOMPLETE_CHAT_CONTINUATION_BLOCK_REASON,
+    }));
+    const pendingBefore = structuredClone(f.repository.state.pendingDatabaseChanges);
+    const eventsBefore = await f.repository.countEvents();
+    const globalBefore = await readFile(f.databasePath);
+    const backupRoot = join(f.request.storageRoot, "backups");
+    await mkdir(backupRoot, { recursive: true });
+    const oldGlobalBackup = join(backupRoot, "state-original.vscdb");
+    const recentGlobalBackup = join(backupRoot, "state-recent.vscdb");
+    await writeFile(oldGlobalBackup, globalBefore);
+    await writeFile(recentGlobalBackup, globalBefore);
+    const globalSource = new DatabaseSync(oldGlobalBackup);
+    try { globalSource.prepare("INSERT INTO cursorDiskKV VALUES (?,?)").run(`agentKv:blob:${blobId}`, blob); }
+    finally { globalSource.close(); }
+    const oldGlobalBefore = await readFile(oldGlobalBackup);
+    const now = Date.now();
+    await utimes(oldGlobalBackup, new Date(now), new Date(now - 31 * 24 * 60 * 60_000));
+    await utimes(recentGlobalBackup, new Date(now), new Date(now - 24 * 60 * 60_000));
+    f.request.managedChatBackups = [oldGlobalBackup, recentGlobalBackup].map(backupPath => ({
+      backupPath, contract: "global", targetPath: f.databasePath,
+    }));
+    const workspaceId = "fe1a6c7f473850204df9f61b8a9f6a82";
+    const workspaceRoot = join(f.request.paths.workspaceStorageRoot, workspaceId);
+    await mkdir(workspaceRoot, { recursive: true });
+    await writeFile(join(workspaceRoot, "workspace.json"), '{"folder":"file:///synthetic-restore-target"}');
+    const workspacePath = join(workspaceRoot, "state.vscdb");
+    const restoreSource = join(backupRoot, `workspace-${workspaceId}-selected.vscdb`);
+    for (const [path, value] of [[workspacePath, "newer local workspace"], [restoreSource, "selected prior workspace"]]) {
+      const database = new DatabaseSync(path!);
+      try {
+        database.exec("CREATE TABLE ItemTable (key TEXT UNIQUE ON CONFLICT REPLACE, value BLOB)");
+        database.exec("CREATE TABLE cursorDiskKV (key TEXT UNIQUE ON CONFLICT REPLACE, value BLOB)");
+        database.prepare("INSERT INTO ItemTable VALUES (?,?)").run("synthetic", value!);
+      } finally { database.close(); }
+    }
+    f.request.mode = "restore-backup";
+    f.request.backupToRestore = restoreSource;
+    f.request.restoreTargetPath = workspacePath;
+    f.request.restoreContract = "workspace";
+    await f.repository.saveState();
+
+    const result = await runHelper(f);
+    expect(result).toMatchObject({ success: true, error: null, applied: [], warnings: [] });
+    const workspace = new DatabaseSync(workspacePath, { readOnly: true });
+    try { expect(workspace.prepare("SELECT value FROM ItemTable WHERE key=?").get("synthetic")?.value).toBe("selected prior workspace"); }
+    finally { workspace.close(); }
+    expect(await readFile(f.databasePath)).toEqual(globalBefore);
+    expect(await readFile(oldGlobalBackup)).toEqual(oldGlobalBefore);
+    expect(await pathExists(recentGlobalBackup)).toBe(false);
+    expect(await pathExists(`${recentGlobalBackup}.gz`)).toBe(true);
+    await withReadableBackup(`${recentGlobalBackup}.gz`, async path => expect(await readFile(path)).toEqual(globalBefore));
+    expect(result.backups).toEqual(expect.arrayContaining([
+      { backupPath: oldGlobalBackup, contract: "global", targetPath: f.databasePath },
+      { backupPath: `${recentGlobalBackup}.gz`, contract: "global", targetPath: f.databasePath },
+    ]));
+    await f.repository.refreshState();
+    expect(f.repository.state.tips[resourceId]).toEqual(tipsBefore);
+    expect(f.repository.state.conflicts).toEqual(conflictsBefore);
+    expect(f.repository.state.pendingDatabaseChanges).toEqual(pendingBefore);
+    expect(f.repository.state.projections[resourceId]).toBeUndefined();
+    expect(await f.repository.countEvents()).toBe(eventsBefore);
+  }, 120_000);
+
   it("restores a chunked peer chat beyond both old limits and preserves its backup and workspace mapping", async () => {
     const f = await createFixture();
     const sourcePath = join(f.request.storageRoot, "peer.sqlite");
@@ -635,6 +865,47 @@ interface Fixture {
   request: HelperRequest;
   requestPath: string;
   databasePath: string;
+}
+
+async function createSupportedCursorInstallation(fixture: Fixture): Promise<void> {
+  const inventory: unknown = JSON.parse(await readFile(join(__dirname, "..", "scripts", "cursor-schema-baseline.json"), "utf8"));
+  validateCursorSnapshot(inventory);
+  for (const gap of findCursorSchemaGaps(inventory)) {
+    inventory.messages[gap.message] = inventory.messages[gap.message]!.filter(field => field.no !== gap.field);
+  }
+  const source = cursorWorkbenchFor(inventory);
+  expect(findCursorSchemaGaps(extractCursorSchema(source))).toEqual([]);
+  const workbenchRoot = join(fixture.request.paths.appRoot, "out", "vs", "workbench");
+  await mkdir(workbenchRoot, { recursive: true });
+  await writeFile(join(workbenchRoot, "workbench.desktop.main.js"), source, "utf8");
+  await writeFile(join(fixture.request.paths.appRoot, "out", "cli.js"), "process.exit(0);\n", "utf8");
+}
+
+function cursorWorkbenchFor(snapshot: CursorSchemaSnapshot): string {
+  const symbols = new Map<string, string>();
+  const enums = new Set<string>();
+  function collect(value: object): void {
+    for (const [key, rawEntry] of Object.entries(value)) {
+      const entry: unknown = rawEntry;
+      if (key === "T" && typeof entry === "string") {
+        if (!symbols.has(entry)) symbols.set(entry, `m${symbols.size}`);
+        if ("kind" in value && value.kind === "enum") enums.add(entry);
+      } else if (typeof entry === "object" && entry !== null) collect(entry);
+    }
+  }
+  for (const name of Object.keys(snapshot.messages)) symbols.set(name, `m${symbols.size}`);
+  for (const fields of Object.values(snapshot.messages)) for (const field of fields) collect(field);
+  function literal(value: unknown, key = ""): string {
+    if (key === "T" && typeof value === "string") return symbols.get(value)!;
+    if (Array.isArray(value)) return `[${value.map((entry: unknown) => literal(entry)).join(",")}]`;
+    if (typeof value === "object" && value !== null) return `{${Object.entries(value).map(([name, entry]) => `${name}:${literal(entry, name)}`).join(",")}}`;
+    if (typeof value === "boolean") return value ? "!0" : "!1";
+    return JSON.stringify(value);
+  }
+  return [...symbols.entries()].map(([name, symbol]) =>
+    enums.has(name) ? `${symbol}=p.makeEnum(${JSON.stringify(name)},[])`
+      : `${symbol}=p.makeMessageType(${JSON.stringify(name)},()=>${literal(snapshot.messages[name] ?? [])})`,
+  ).join(",");
 }
 
 async function createFixture(): Promise<Fixture> {

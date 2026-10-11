@@ -495,6 +495,12 @@ export class SyncManager implements vscode.Disposable {
   private readonly adapterUseIdleResolvers: Array<() => void> = [];
   /** Blocks new users while queued adapter generations are being retired. */
   private adapterReplacementBarrier: Promise<void> | null = null;
+  private workspaceMappingConsumersToRefresh: {
+    repository: SyncRepository;
+    generation: number;
+    repositoryId: string | null;
+    repositoryPath: string | null;
+  } | null = null;
   private repositoryWatcher: RepositoryWatcher | null = null;
   private pollTimer: NodeJS.Timeout | null = null;
   private chatPollTimer: NodeJS.Timeout | null = null;
@@ -517,6 +523,7 @@ export class SyncManager implements vscode.Disposable {
       const startedAt = Date.now();
       try {
         await this.withAdapterUse(() => this.performSync(manual, scope));
+        await this.refreshAutomaticWorkspaceMappingConsumers();
       } finally {
         const took = Date.now() - startedAt;
         if (took >= SLOW_SYNC_CYCLE_MS) {
@@ -1576,6 +1583,44 @@ export class SyncManager implements vscode.Disposable {
   private async refreshWorkspaceMappingConsumers(): Promise<void> {
     await this.refreshAdapters();
     await this.startFinalizer();
+  }
+
+  private async refreshAutomaticWorkspaceMappingConsumers(): Promise<void> {
+    const pending = this.workspaceMappingConsumersToRefresh;
+    if (pending === null) return;
+    this.workspaceMappingConsumersToRefresh = null;
+    const { repository, generation, repositoryId, repositoryPath } = pending;
+    const current = () => this.configuredOpenGeneration === generation &&
+      this.configuration.enabled &&
+      this.workspaceMappingCommandIsCurrent(repository, repositoryId, repositoryPath);
+    if (!current()) return;
+    try {
+      await this.refreshAdapters();
+      if (current()) await this.startFinalizer(current);
+    } catch (error) {
+      if (current()) {
+        this.workspaceMappingConsumersToRefresh = pending;
+      }
+      throw error;
+    }
+  }
+
+  private async retryAutomaticWorkspaceMappings(repository: SyncRepository): Promise<boolean> {
+    if (this.disposed || this.repository !== repository ||
+        !repository.state.pendingDatabaseChanges.some(change =>
+          (change.kind === "workspace-storage" ||
+            (change.kind === "chat" && change.blockedReason === WORKSPACE_MAPPING_BLOCK_REASON)) &&
+          !isPermanentExclusionReason(change.blockedReason))) return false;
+    const generation = this.configuredOpenGeneration;
+    const repositoryId = this.configuration.repositoryId;
+    const repositoryPath = this.configuration.repositoryPath;
+    const pass = await this.ensureWorkspaceMappings(repository);
+    if (pass.automaticMappings > 0) {
+      // Adapter retirement must wait until runCycle has released its lease.
+      this.workspaceMappingConsumersToRefresh = { repository, generation, repositoryId, repositoryPath };
+      this.status.log(`Automatically mapped ${pass.automaticMappings} workspace(s) using verified local identities.`);
+    }
+    return pass.mappingStateChanged || pass.automaticMappings > 0;
   }
 
   private automaticWorkspaceMappingSelections(
@@ -5840,6 +5885,7 @@ export class SyncManager implements vscode.Disposable {
         scan.deferredAdapterIds,
         scan.adapterIndexes,
       );
+      const automaticMappingStateChanged = await this.retryAutomaticWorkspaceMappings(repository);
       const successfulActivity =
         manual ||
         totalPublishedCount > 0 ||
@@ -5849,6 +5895,7 @@ export class SyncManager implements vscode.Disposable {
         pendingPruned ||
         compatibilityChanged ||
         appliedProjectionStateChanged ||
+        automaticMappingStateChanged ||
         repository.state.pendingDatabaseChanges.length !== pendingCountBefore ||
         repository.state.lastError !== null;
       const stateNeedsPersist =
@@ -6749,6 +6796,7 @@ export class SyncManager implements vscode.Disposable {
         if (
           tip === undefined ||
           tip.operation === "delete" ||
+          this.resourceApplyBlockReason(tip) !== null ||
           typeof sourceWorkspaceId !== "string"
         ) {
           continue;
@@ -7839,6 +7887,8 @@ export class SyncManager implements vscode.Disposable {
 
   private helperSyncOptions(): HelperSyncOptions {
     return {
+      managedChatBackups: this.context.globalState.get<StoredHelperBackup[]>(LAST_HELPER_BACKUPS_KEY, [])
+        .slice(0, 50).map(({ backupPath, contract, targetPath }) => ({ backupPath, contract, targetPath })),
       ignoredSettings: this.configuration.ignoredSettings,
       ignoredExtensions: this.configuration.ignoredExtensions,
       ignoredUserFiles: this.configuration.ignoredUserFiles,
@@ -7893,11 +7943,13 @@ export class SyncManager implements vscode.Disposable {
       )
     ) {
       this.status.setStatus(
-        "pending-restart",
+        repository.state.pendingDatabaseChanges.some(change => change.blockedReason === undefined)
+          ? "pending-restart" : "deferred",
         pendingRestartDetail(
           repository.state.pendingDatabaseChanges,
           this.configuration.applyOnShutdown,
-        ),
+        ) + (this.warnings.standing().length === 0 ? "" :
+          ` ${this.warnings.standing().length} synchronization warning(s) also require attention; open diagnostics for details.`),
       );
     } else if (!this.configuration.enabled) {
       this.status.setStatus("disabled");
@@ -9889,7 +9941,7 @@ export function pendingRestartDetail(
           `Run "${RESTART_TO_APPLY_TITLE}" to write them - quitting and reopening Cursor does not.`,
     deferred.length === 0
       ? ""
-      : `${deferred.length} change(s) are deferred: ${commonestBlockedReason(deferred)}`,
+      : `${deferred.length} change(s) are deferred: ${summarizeDeferredReasons(deferred)}`,
     excluded.length === 0
       ? ""
       : `${excluded.length} change(s) are excluded by this computer's settings and are not waiting for anything: ${commonestBlockedReason(excluded)}`,
@@ -9916,6 +9968,21 @@ function commonestBlockedReason(
     (left, right) => right[1] - left[1] || left[0].localeCompare(right[0]),
   )[0] ?? [""];
   return reason.length === 0 ? "Update Cursor and try again." : reason;
+}
+
+function summarizeDeferredReasons(deferred: readonly PendingDatabaseChange[]): string {
+  const groups = new Map<string, PendingDatabaseChange[]>();
+  for (const change of deferred) {
+    const reason = change.blockedReason ?? "Update Cursor and try again.";
+    const group = groups.get(reason) ?? [];
+    group.push(change);
+    groups.set(reason, group);
+  }
+  if (groups.size === 1) return groups.keys().next().value ?? "Update Cursor and try again.";
+  return [...groups.entries()]
+    .sort((left, right) => right[1].length - left[1].length || left[0].localeCompare(right[0]))
+    .map(([reason, changes]) => `${changes.length} (${summarizePendingKinds(changes)}): ${reason}`)
+    .join(" ");
 }
 
 function summarizePendingKinds(

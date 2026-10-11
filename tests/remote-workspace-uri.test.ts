@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { TextDecoder } from "node:util";
 import {
   normalizeWorkspaceUri,
   resolveTargetWorkspace,
@@ -139,7 +140,51 @@ describe("the two spellings of one SSH host", () => {
     expect(normalizeWorkspaceUri(unsafe, "win32")).toContain(descriptor);
   });
 
-  it("rejects and memoizes a structurally hostile descriptor before parsing", () => {
+  it.each([
+    ["different duplicate names", '{"hostName":"other","hostName":"safe-host"}'],
+    ["identical duplicate names", '{"hostName":"safe-host","hostName":"safe-host"}'],
+    ["escaped duplicate names", '{"hostName":"other","host\\u004eame":"safe-host"}'],
+    ["unknown connection fields", '{"hostName":"safe-host","user":"other"}'],
+    ["comments", '{/* connection */"hostName":"safe-host"}'],
+    ["trailing commas", '{"hostName":"safe-host",}'],
+    ["trailing objects", '{"hostName":"safe-host"}{}'],
+    ["non-string names", '{"hostName":["safe-host"]}'],
+    ["byte-order mark", '\uFEFF{"hostName":"safe-host"}'],
+  ])("preserves ambiguous or unsupported descriptors: %s", (_label, json) => {
+    expectDescriptorPreserved(Buffer.from(json, "utf8"));
+  });
+
+  it.each([
+    Buffer.concat([
+      Buffer.from('{"hostName":"', "utf8"),
+      Buffer.from([0xff]),
+      Buffer.from('","hostName":"safe-host"}', "utf8"),
+    ]),
+    Buffer.concat([
+      Buffer.from('{"hostName":"safe-host', "utf8"),
+      Buffer.from([0xff]),
+      Buffer.from('"}', "utf8"),
+    ]),
+  ])("preserves invalid UTF-8 descriptors", (bytes) => {
+    expectDescriptorPreserved(bytes);
+  });
+
+  it.each([
+    '{ "hostName" : "safe-host" }',
+    '{"host\\u004eame":"safe\\u002dhost"}',
+  ])("retains strict single-field alias equivalence: %s", (json) => {
+    const descriptor = Buffer.from(json, "utf8").toString("hex").toUpperCase();
+    const uri = `vscode-remote://ssh-remote%2B${descriptor}/synthetic`;
+    const alias = "vscode-remote://ssh-remote%2Bsafe-host/synthetic";
+    expect(normalizeWorkspaceUri(uri, "win32")).toBe(
+      normalizeWorkspaceUri(alias, "win32"),
+    );
+    expect(resolveTargetWorkspace("source", uri, [
+      { id: "local", uri: alias, basename: "synthetic" },
+    ], {}, "win32")).toBe("local");
+  });
+
+  it("rejects and memoizes a structurally hostile descriptor before decoding", () => {
     const descriptor = Buffer.from(
       `{"hostName":"hostile","future":[${Array.from(
         { length: 22_000 },
@@ -148,13 +193,13 @@ describe("the two spellings of one SSH host", () => {
       "utf8",
     ).toString("hex");
     const uri = `vscode-remote://ssh-remote%2B${descriptor}/home/project`;
-    const parse = vi.spyOn(JSON, "parse");
+    const decode = vi.spyOn(TextDecoder.prototype, "decode");
     try {
       expect(normalizeWorkspaceUri(uri, "linux")).toContain(descriptor);
       expect(normalizeWorkspaceUri(uri, "linux")).toContain(descriptor);
-      expect(parse).not.toHaveBeenCalled();
+      expect(decode).not.toHaveBeenCalled();
     } finally {
-      parse.mockRestore();
+      decode.mockRestore();
     }
   });
 
@@ -167,3 +212,16 @@ describe("the two spellings of one SSH host", () => {
     ).toBe("file:///c:/users/ckdgh/desktop/projects/cursor-setting-sync");
   });
 });
+
+function expectDescriptorPreserved(bytes: Buffer): void {
+  const descriptor = bytes.toString("hex");
+  const uri = `vscode-remote://ssh-remote%2B${descriptor}/synthetic`;
+  const alias = "vscode-remote://ssh-remote%2Bsafe-host/synthetic";
+  expect(normalizeWorkspaceUri(uri, "win32")).toBe(
+    `vscode-remote://ssh-remote+${descriptor}/synthetic`,
+  );
+  expect(workspaceUriMatchesAny(uri, [alias], "win32")).toBe(false);
+  expect(resolveTargetWorkspace("source", uri, [
+    { id: "local", uri: alias, basename: "synthetic" },
+  ], {}, "win32")).toBeNull();
+}

@@ -118,6 +118,9 @@ export type CollectChatTipAgentKv = (
 export interface ChatTipEnrichmentOptions {
   /** The offline worker releases each large source/output pair before continuing. */
   offline?: boolean;
+  fallbackAgentKvLookup?: AgentKvBlobLookup;
+  fallbackAgentKvGeneration?: string;
+  requireComplete?: boolean;
   cursor: ChatTipEnrichmentCursor;
   maxPayloadBytes: number;
   collectAgentKv: CollectChatTipAgentKv;
@@ -629,6 +632,9 @@ async function planChatTipEnrichment(
   if (collected.agentKv === null) {
     return null;
   }
+  if (options.requireComplete === true && collected.agentKv.missingIds.length > 0) {
+    return null;
+  }
   const pruneProof = validateSourceMissingPruneProof(
     source,
     collected.agentKv,
@@ -699,6 +705,7 @@ async function planChatTipEnrichment(
       );
     }
     const activeClosureComplete = closure.status === "complete";
+    if (options.requireComplete === true && !activeClosureComplete) return null;
     appliesCore =
       enriched.agentKv.missingIds.length === 0 && activeClosureComplete;
     if (enriched.agentKv.missingIds.length === 0 && !appliesCore) {
@@ -938,14 +945,14 @@ function enrichmentAttemptKey(
   candidate: ChatTipEnrichmentCandidate,
   options: ChatTipEnrichmentOptions,
 ): string {
-  return `${candidate.tip.versionId}\n${options.databaseGeneration ?? ""}\n${options.maxPayloadBytes}\n${enrichmentWorkLimit(options)}`;
+  return `${candidate.tip.versionId}\n${options.databaseGeneration ?? ""}\n${options.maxPayloadBytes}\n${enrichmentWorkLimit(options)}\n${options.requireComplete === true}\n${options.fallbackAgentKvGeneration ?? ""}`;
 }
 
 function enrichmentPolicyAttemptKey(
   candidate: ChatTipEnrichmentCandidate,
   options: ChatTipEnrichmentOptions,
 ): string {
-  return `tip-policy\n${candidate.tip.versionId}\n${options.maxPayloadBytes}\n${enrichmentWorkLimit(options)}`;
+  return `tip-policy\n${candidate.tip.versionId}\n${options.maxPayloadBytes}\n${enrichmentWorkLimit(options)}\n${options.requireComplete === true}\n${options.fallbackAgentKvGeneration ?? ""}`;
 }
 
 function enrichmentWorkLimit(options: ChatTipEnrichmentOptions): number {
@@ -1135,6 +1142,9 @@ export async function enrichCurrentChatTipsFromLiveDatabase(
   databasePath: string,
   options: LiveChatTipEnrichmentOptions,
 ): Promise<ChatTipEnrichmentResult> {
+  if (options.fallbackAgentKvLookup !== undefined && options.offline !== true) {
+    throw new Error("Backup blob lookup is restricted to offline chat enrichment");
+  }
   const databaseGeneration = await agentKvDatabaseGeneration(databasePath);
   // An object cell keeps TypeScript's control-flow analysis honest across the
   // awaited collector callback, which may lazily assign the connection.
@@ -1164,6 +1174,7 @@ export async function enrichCurrentChatTipsFromLiveDatabase(
           connection.current,
           snapshot,
           context,
+          options.fallbackAgentKvLookup,
         );
       },
     });
@@ -1176,6 +1187,7 @@ async function collectLiveAgentKv(
   database: DatabaseSync,
   snapshot: PortableChatSnapshot,
   context: ChatTipAgentKvContext,
+  fallbackLookup?: AgentKvBlobLookup,
 ): Promise<ChatTipAgentKvCollection | null> {
   const states = conversationStatesForEnrichment(
     snapshot,
@@ -1232,7 +1244,7 @@ async function collectLiveAgentKv(
     };
   }
   let databaseRowOverBudget = false;
-  const lookupExactBlob: AgentKvBlobLookup = (key, remainingBytes) => {
+  const lookupLiveBlob: AgentKvBlobLookup = (key, remainingBytes) => {
     const retained = existing.get(key);
     if (retained !== undefined) {
       return {
@@ -1308,6 +1320,19 @@ async function collectLiveAgentKv(
       bytes,
       valueType: metadata.valueType,
     };
+  };
+  const lookupExactBlob: AgentKvBlobLookup = async (key, remainingBytes) => {
+    const live = await lookupLiveBlob(key, remainingBytes);
+    if (fallbackLookup === undefined ||
+      (live.status === "found" && sha256(live.bytes) === key.slice(AGENT_KV_BLOB_PREFIX.length))) return live;
+    const recovered = await fallbackLookup(key, remainingBytes);
+    if (recovered.status === "found" && recovered.key === key &&
+      recovered.bytes instanceof Uint8Array && recovered.bytes.byteLength <= remainingBytes &&
+      (recovered.valueType === undefined || recovered.valueType === "text" || recovered.valueType === "blob") &&
+      sha256(recovered.bytes) === key.slice(AGENT_KV_BLOB_PREFIX.length)) return recovered;
+    if (recovered.status === "unreadable") throw new Error("Backup blob lookup could not be safely completed");
+    if (recovered.status === "over-budget") return recovered;
+    return live;
   };
   const maxNodes = Math.min(
     CHAT_TIP_ENRICHMENT_MAX_NODES,
@@ -1505,6 +1530,7 @@ export async function agentKvDatabaseGeneration(
 async function fileGeneration(path: string, optional: boolean): Promise<string> {
   try {
     const value = await stat(path, { bigint: true });
+    if (optional && value.size === 0n) return "missing";
     return [
       value.dev,
       value.ino,

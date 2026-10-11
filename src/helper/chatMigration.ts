@@ -11,6 +11,7 @@ import { chatContinuationApplyBlockReason } from "../sync/chatContinuationPolicy
 import { canInspectChatCompatibility } from "../chat/dataCompatibility";
 import type { ResourceTip } from "../types";
 import type { HelperRequest } from "./types";
+import { withManagedChatBackupLookup } from "./chatBackupRecovery";
 
 export function helperAcceptsChatProducer(tip: ResourceTip, request: HelperRequest): boolean {
   const producer = effectiveTipProducer(tip);
@@ -34,17 +35,31 @@ export async function migrateOfflineChatTips(
 ): Promise<{ published: number; warnings: string[] }> {
   const warnings: string[] = [];
   const publishedIds = new Set<string>();
-  const candidates = buildChatTipEnrichmentCandidateIndex(repository.state.tips);
+  const candidates = buildChatTipEnrichmentCandidateIndex(repository.state.tips).filter(candidate => helperAcceptsChatProducer(candidate.tip, request));
+  if (candidates.length === 0) return { published: 0, warnings: [] };
+  await withManagedChatBackupLookup({
+    storageRoot: request.storageRoot,
+    globalDatabasePath: request.paths.globalDatabase,
+    ...(request.managedChatBackups === undefined ? {} : { registeredBackups: request.managedChatBackups }),
+    beforeRead: beforeCandidate,
+    heartbeat,
+  }, async recovery => {
   for (const candidate of candidates) {
     if (!helperAcceptsChatProducer(candidate.tip, request)) {
       continue;
     }
+    const attemptIdentity = `${candidate.tip.versionId}\n${request.syncOptions.maxPayloadBytes}\n${request.cursorDataSchema ?? request.expectedCursorVersion}`;
+    if (!recovery.shouldAttempt(attemptIdentity)) continue;
     await beforeCandidate();
     const result = await enrichCurrentChatTipsFromLiveDatabase(
       repository,
       request.paths.globalDatabase,
       {
         offline: true,
+        requireComplete: true,
+        fallbackAgentKvLookup: recovery.lookup,
+        fallbackAgentKvGeneration: recovery.generation,
+        beforePublish: () => recovery.beforePublish(),
         cursor: { afterResourceId: null },
         candidateIndex: [candidate],
         batchSize: 1,
@@ -60,11 +75,13 @@ export async function migrateOfflineChatTips(
       continue;
     }
     warnings.push(...result.warnings);
+    recovery.remember(attemptIdentity);
     for (const id of result.publishedResourceIds) {
       publishedIds.add(id);
     }
     await new Promise<void>((resolve) => setImmediate(resolve));
   }
+  });
   if (publishedIds.size > 0) {
     const checkpoint = await absorbedCheckpointManifest(repository);
     const reconciled = new EventReconciler().reconcile(

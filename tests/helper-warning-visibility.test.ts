@@ -8,7 +8,8 @@ vi.mock("vscode", () => ({
   extensions: { all: [] },
 }));
 
-import { helperWarningObservation, settledStatus, SyncManager } from "../src/sync/manager";
+import { helperWarningObservation, INCOMPLETE_CHAT_CONTINUATION_BLOCK_REASON, settledStatus, SyncManager, WORKSPACE_MAPPING_BLOCK_REASON } from "../src/sync/manager";
+import { PERMANENT_EXCLUSION_REASONS } from "../src/sync/resourcePolicy";
 import {
   HELPER_WARNING_SOURCE,
   StandingWarningRegistry,
@@ -17,7 +18,7 @@ import {
 import { filterPublishableChanges } from "../src/sync/versionPolicy";
 import { sha256 } from "../src/protocol/canonical";
 import type { HelperResult } from "../src/helper/types";
-import type { ResourceSnapshot } from "../src/types";
+import type { PendingDatabaseChange, ResourceSnapshot } from "../src/types";
 import type { SyncRepository } from "../src/protocol/repository";
 
 const HOUR = 60 * 60 * 1000;
@@ -65,42 +66,65 @@ function helperResult(overrides: Partial<HelperResult> = {}): HelperResult {
   };
 }
 
+async function helperStatusFixture(pending: PendingDatabaseChange[] = []) {
+  const extensionStorage = await mkdtemp(join(tmpdir(), "cursor-sync-helper-status-"));
+  roots.push(extensionStorage);
+  const registry = new StandingWarningRegistry(HOUR);
+  const status = { log: vi.fn(), setStatus: vi.fn() };
+  const repository = { state: { conflicts: [], pendingDatabaseChanges: pending } } as unknown as SyncRepository;
+  const manager = Object.assign(Object.create(SyncManager.prototype) as object, {
+    paths: { extensionStorage },
+    warnings: registry,
+    status,
+    repository,
+    compatibility: { compatible: true },
+    configuration: { enabled: true, applyOnShutdown: true },
+    disposed: false,
+    helperFailure: null,
+    recordHelperBackups: vi.fn().mockResolvedValue(undefined),
+    reportAbandonedHelpers: vi.fn().mockResolvedValue(undefined),
+    announceHelperFailure: vi.fn(),
+    startFinalizer: vi.fn().mockResolvedValue(undefined),
+  }) as unknown as {
+    consumeHelperResults(options?: { atStartup: boolean }): Promise<void>;
+    updateStatus(repository: SyncRepository): void;
+    helperFailure: string | null;
+  };
+  let sequence = 0;
+  const consume = async (overrides: Partial<HelperResult> | Partial<HelperResult>[], atStartup: boolean) => {
+    for (const entry of Array.isArray(overrides) ? overrides : [overrides]) {
+      const requestId = `11111111-1111-4111-8111-${String(++sequence).padStart(12, "0")}`;
+      const result = helperResult({ requestId, ...entry });
+      await writeFile(join(extensionStorage, `helper-result-${requestId}.json`), JSON.stringify(result));
+    }
+    await manager.consumeHelperResults({ atStartup });
+    manager.updateStatus(repository);
+    expect(await readdir(extensionStorage)).toEqual([]);
+  };
+  return { registry, status, repository, manager, consume };
+}
+
+function protectedDeferredChanges(): PendingDatabaseChange[] {
+  const entry = (kind: PendingDatabaseChange["kind"], resourceId: string, blockedReason: string, changeIndex: number): PendingDatabaseChange => ({
+    eventHash: "a".repeat(64), changeIndex, resourceId, kind, blockedReason,
+  });
+  return [
+    entry("workspace-storage", WORKSPACE_DATABASE, WORKSPACE_MAPPING_BLOCK_REASON, 0),
+    entry("chat", "chat/01234567-89ab-4cde-8fab-0123456789ab", INCOMPLETE_CHAT_CONTINUATION_BLOCK_REASON, 1),
+    ...Array.from({ length: 233 }, (_unused, index) => entry("workspace-storage", `workspace-storage/excluded-${index}%2Fstate.vscdb`, PERMANENT_EXCLUSION_REASONS[2], index + 2)),
+  ];
+}
+
 describe("helper-reported warnings reach the user", () => {
   it("consumes actual shutdown results and checks status as well as the empty queue", async () => {
-    const extensionStorage = await mkdtemp(join(tmpdir(), "cursor-sync-helper-status-"));
-    roots.push(extensionStorage);
-    const registry = new StandingWarningRegistry(HOUR);
-    const status = { log: vi.fn(), setStatus: vi.fn() };
-    const repository = { state: { conflicts: [], pendingDatabaseChanges: [] } } as unknown as SyncRepository;
-    const manager = Object.assign(Object.create(SyncManager.prototype) as object, {
-      paths: { extensionStorage },
-      warnings: registry,
-      status,
-      repository,
-      compatibility: { compatible: true },
-      configuration: { enabled: true },
-      disposed: false,
-      helperFailure: null,
-      recordHelperBackups: vi.fn().mockResolvedValue(undefined),
-      reportAbandonedHelpers: vi.fn().mockResolvedValue(undefined),
-    }) as unknown as {
-      consumeHelperResults(options?: { atStartup: boolean }): Promise<void>;
-      updateStatus(repository: SyncRepository): void;
-    };
+    const fixture = await helperStatusFixture();
+    const { registry, status, repository, manager } = fixture;
     const observations = [
       "workspace-a/state.vscdb: Ignored 1 unknown column(s) in composerHeaders.",
       "Skipped agent blob enrichment for chat/empty-state-draft: Chat snapshot composer ID is invalid..",
     ];
-    let sequence = 0;
     const consume = async (overrides: Partial<HelperResult> | Partial<HelperResult>[], atStartup: boolean) => {
-      for (const entry of Array.isArray(overrides) ? overrides : [overrides]) {
-        const requestId = `11111111-1111-4111-8111-${String(++sequence).padStart(12, "0")}`;
-        const result = helperResult({ requestId, ...entry });
-        await writeFile(join(extensionStorage, `helper-result-${requestId}.json`), JSON.stringify(result));
-      }
-      await manager.consumeHelperResults({ atStartup });
-      manager.updateStatus(repository);
-      expect(await readdir(extensionStorage)).toEqual([]);
+      await fixture.consume(overrides, atStartup);
       expect(repository.state.pendingDatabaseChanges).toEqual([]);
     };
 
@@ -132,6 +156,65 @@ describe("helper-reported warnings reach the user", () => {
     ], true);
     expect(registry.standingFor(HELPER_WARNING_SOURCE)).toEqual([]);
     expect(status.setStatus).toHaveBeenLastCalledWith("up-to-date", undefined);
+  });
+
+  it("keeps the repaired PC deferred until the separate mapping and complete-source requirements are met", async () => {
+    const pending = protectedDeferredChanges();
+    const fixture = await helperStatusFixture(structuredClone(pending));
+    const { manager, repository, status, registry } = fixture;
+    await fixture.consume({ warnings: [], applied: ["workspace-storage/repaired-a%2Fstate.vscdb", "workspace-storage/repaired-b%2Fstate.vscdb"] }, true);
+
+    expect(status.setStatus).toHaveBeenLastCalledWith("deferred", expect.stringContaining("2 change(s) are deferred:"));
+    const detail = status.setStatus.mock.calls.at(-1)?.[1] as string;
+    expect(detail).toContain(`1 (1 workspace-storage): ${WORKSPACE_MAPPING_BLOCK_REASON}`);
+    expect(detail).toContain(`1 (1 chat): ${INCOMPLETE_CHAT_CONTINUATION_BLOCK_REASON}`);
+    expect(detail).toContain("233 change(s) are excluded");
+    expect(detail).not.toContain("the next time you close Cursor");
+    expect(repository.state.pendingDatabaseChanges).toEqual(pending);
+    expect(registry.standing()).toEqual([]);
+
+    await fixture.consume({ warnings: [DROPPED_BACKUP], skipped: [DROPPED_BACKUP] }, true);
+    expect(status.setStatus).toHaveBeenLastCalledWith("deferred", expect.stringContaining("1 synchronization warning(s) also require attention"));
+    expect(registry.standingFor(HELPER_WARNING_SOURCE)).toHaveLength(1);
+    expect(repository.state.pendingDatabaseChanges).toEqual(pending);
+
+    repository.state.pendingDatabaseChanges.push({
+      eventHash: "b".repeat(64), changeIndex: 0,
+      resourceId: "workspace-storage/new-incoming%2Fstate.vscdb", kind: "workspace-storage",
+    });
+    manager.updateStatus(repository);
+    expect(status.setStatus).toHaveBeenLastCalledWith("pending-restart", expect.stringContaining("1 synchronization warning(s) also require attention"));
+    expect(status.setStatus.mock.calls.at(-1)?.[1]).toContain("1 workspace-storage");
+    expect(registry.standingFor(HELPER_WARNING_SOURCE)).toHaveLength(1);
+
+    repository.state.pendingDatabaseChanges = pending.filter(change => change.blockedReason === PERMANENT_EXCLUSION_REASONS[2]);
+    manager.updateStatus(repository);
+    expect(status.setStatus).toHaveBeenLastCalledWith("partial", expect.stringContaining("1 warning(s)"));
+  });
+
+  it("keeps a real helper failure and an unresolved conflict above both deferred and ready work", async () => {
+    const pending = protectedDeferredChanges();
+    const fixture = await helperStatusFixture(structuredClone(pending));
+    const { manager, repository, status } = fixture;
+    await fixture.consume({ success: false, error: "The workspace apply could not verify its final local generation.", warnings: [] }, true);
+    expect(status.setStatus).toHaveBeenLastCalledWith("error", expect.stringContaining("final local generation"));
+    expect(repository.state.pendingDatabaseChanges).toEqual(pending);
+
+    repository.state.conflicts.push({
+      conflictId: "workspace-fork", resourceId: WORKSPACE_DATABASE, kind: "workspace-storage",
+      baseVersionId: null, tipVersionIds: ["a#0", "b#0"], createdAt: new Date(T0).toISOString(),
+    });
+    manager.updateStatus(repository);
+    expect(status.setStatus).toHaveBeenLastCalledWith("conflict", "1 synchronization conflict(s) require attention.");
+    repository.state.pendingDatabaseChanges.push({
+      eventHash: "b".repeat(64), changeIndex: 0,
+      resourceId: "workspace-storage/new-incoming%2Fstate.vscdb", kind: "workspace-storage",
+    });
+    manager.updateStatus(repository);
+    expect(status.setStatus).toHaveBeenLastCalledWith("conflict", expect.any(String));
+    repository.state.conflicts = [];
+    manager.updateStatus(repository);
+    expect(status.setStatus).toHaveBeenLastCalledWith("error", expect.stringContaining("final local generation"));
   });
 
   it("turns a skipped-resource warning into a standing warning and a non-green status", () => {

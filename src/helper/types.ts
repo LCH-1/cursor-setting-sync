@@ -41,7 +41,9 @@ export interface HelperRequest {
   paths: CursorPaths;
   changes: HelperChange[];
   workspaceMappings: Record<string, string>;
+  managedChatBackups?: HelperBackup[];
   syncOptions: {
+    managedChatBackups?: HelperBackup[];
     ignoredSettings: string[];
     ignoredExtensions: string[];
     /** Absent in helper-request files written before this option existed. */

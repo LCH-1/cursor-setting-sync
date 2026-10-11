@@ -2100,6 +2100,88 @@ describe("background Git pull throttling", () => {
 });
 
 describe("runtime synchronization completion evidence", () => {
+  it("automatically retries a late exact workspace and durably releases only its mapping hold", async () => {
+    const fixture = await createSyncHarness({
+      id: "automatic-workspace", kinds: ["workspace-storage"], appliesWhileRunning: false,
+      scan: async () => ({ snapshots: [], deletions: [], warnings: [] }),
+      apply: vi.fn(async () => undefined),
+    });
+    const runtime = fixture.manager as unknown as {
+      paths: CursorPaths;
+      configuration: ExtensionConfiguration;
+      adapterUseCount: number;
+      refreshAdapters(): Promise<void>;
+      startFinalizer(): Promise<void>;
+    };
+    const storage = join(runtime.paths.extensionStorage, "workspaces");
+    await mkdir(storage);
+    runtime.paths.workspaceStorageRoot = storage;
+    const mappings: Record<string, string> = {};
+    const setMapping = vi.fn(async (source: string, target: string) => { mappings[source] = target; });
+    Object.assign(runtime.configuration, {
+      syncWorkspaceStorage: true, workspaceMappings: mappings, setWorkspaceMapping: setMapping,
+    });
+    const peer = await SyncRepository.open(fixture.repository.root,
+      join(runtime.paths.extensionStorage, "peer-local"), "a sufficiently long test passphrase", 4 * 1024 * 1024,
+      { extensionVersion: "0.0.61", cursorVersion: "3.15.6", vscodeVersion: "1.125.0" });
+    const content = Buffer.from("{}");
+    const resourceId = "workspace-storage/automatic-source%2Fnotepads.json";
+    await peer.publish([{
+      resourceId, kind: "workspace-storage", content, semanticHash: sha256(content),
+      metadata: { workspaceId: "automatic-source", workspaceUri: "vscode-remote://ssh-remote+exact/home/project" },
+    }], []);
+    const refresh = vi.spyOn(runtime, "refreshAdapters").mockImplementation(async () => {
+      expect(runtime.adapterUseCount).toBe(0);
+    });
+    const finalizer = vi.spyOn(runtime, "startFinalizer").mockResolvedValue();
+    try {
+      await fixture.manager.syncNow(false);
+      expect(fixture.repository.state.pendingDatabaseChanges).toHaveLength(1);
+      expect(fixture.repository.state.pendingDatabaseChanges[0]?.blockedReason).toBe(WORKSPACE_MAPPING_BLOCK_REASON);
+      expect(refresh).not.toHaveBeenCalled();
+      await writeWorkspaceIdentity(storage, "local-exact", "vscode-remote://ssh-remote+exact/home/project");
+      await fixture.manager.syncNow(false);
+      expect(fixture.repository.state.pendingDatabaseChanges[0]?.blockedReason).toBeUndefined();
+      expect(setMapping).toHaveBeenCalledOnce();
+      expect(mappings).toEqual({ "automatic-source": "local-exact" });
+      expect(refresh).toHaveBeenCalledOnce();
+      expect(finalizer).toHaveBeenCalledOnce();
+      const persisted = await fixture.repository.stateStore.loadOrCreate(fixture.repository.repository.repositoryId);
+      expect(persisted.pendingDatabaseChanges).toEqual(fixture.repository.state.pendingDatabaseChanges);
+      await fixture.manager.syncNow(false);
+      expect(setMapping).toHaveBeenCalledOnce();
+      expect(refresh).toHaveBeenCalledOnce();
+      expect(vscodeRuntime.showQuickPick).not.toHaveBeenCalled();
+    } finally {
+      await fixture.manager.shutdown();
+    }
+  });
+
+  it("never refreshes old workspace consumers after a newer configuration lifecycle started", async () => {
+    const fixture = await createSyncHarness();
+    const runtime = fixture.manager as unknown as {
+      configuredOpenGeneration: number;
+      workspaceMappingConsumersToRefresh: unknown;
+      refreshAdapters(): Promise<void>;
+      startFinalizer(): Promise<void>;
+    };
+    runtime.workspaceMappingConsumersToRefresh = {
+      repository: fixture.repository, generation: runtime.configuredOpenGeneration,
+      repositoryId: fixture.repository.repository.repositoryId, repositoryPath: fixture.repository.root,
+    };
+    runtime.configuredOpenGeneration++;
+    const refresh = vi.spyOn(runtime, "refreshAdapters").mockResolvedValue();
+    const finalizer = vi.spyOn(runtime, "startFinalizer").mockResolvedValue();
+    try {
+      await fixture.manager.syncNow(false);
+      expect(refresh).not.toHaveBeenCalled();
+      expect(finalizer).not.toHaveBeenCalled();
+      expect(runtime.workspaceMappingConsumersToRefresh).toBeNull();
+    } finally {
+      await fixture.manager.shutdown();
+    }
+  });
+
   it("reports both successful idle cycles while preserving the last activity timestamp", async () => {
     const fixture = await createSyncHarness();
     const runtime = runtimeCompletionInternals(fixture.manager);
@@ -3550,7 +3632,7 @@ function createManager(
     warnings: [],
   } satisfies CompatibilityReport;
   return new SyncManager(
-    {} as never,
+    { globalState: { get: (_key: string, fallback: unknown) => fallback } } as never,
     options.paths ??
       ({
         extensionStorage: "extension-storage",

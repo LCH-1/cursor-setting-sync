@@ -70,7 +70,7 @@ function digestMeter(maxBytes: number) {
   return { stream, finish: () => ({ bytes, hash: hash.digest("hex") }) };
 }
 
-async function inflateArchive(path: string, metadata: ArchiveMetadata, destination?: string): Promise<void> {
+async function inflateArchive(path: string, metadata: ArchiveMetadata, destination?: string, signal?: AbortSignal): Promise<void> {
   const identity = await fileInfo(path);
   if (identity === null) throw new Error(`Compressed backup disappeared: ${path}`);
   if (identity.size > metadata.sourceBytes * 1.01 + 1024 * 1024) throw new Error("Compressed backup exceeds its bounded input size");
@@ -78,23 +78,61 @@ async function inflateArchive(path: string, metadata: ArchiveMetadata, destinati
   const output = destination === undefined
     ? new Writable({ write(_chunk, _encoding, callback) { callback(); } })
     : createWriteStream(destination, { flags: "wx", mode: 0o600 });
-  await pipeline(createReadStream(path), createGunzip(), meter.stream, output);
+  await pipeline(createReadStream(path), createGunzip(), meter.stream, output, ...(signal === undefined ? [] : [{ signal }]));
   const digest = meter.finish();
   if (digest.bytes !== metadata.sourceBytes || digest.hash !== metadata.sourceSha256 ||
     !sameFile(identity, await fileInfo(path))) throw new Error(`Compressed backup failed round-trip verification: ${path}`);
 }
 
 /** Old journals keep their original .vscdb paths; resolve the verified archive transparently. */
-export async function withReadableBackup<T>(path: string, operation: (source: string) => Promise<T>): Promise<T> {
+export interface ReadableBackupBudget {
+  maxSourceBytes?: number;
+  maxCompressedBytes?: number;
+  signal?: AbortSignal;
+  beforeRead?: () => Promise<void>;
+  isolatePlain?: boolean;
+}
+
+export async function withReadableBackup<T>(path: string, operation: (source: string) => Promise<T>, budget: ReadableBackupBudget = {}): Promise<T> {
+  for (const limit of [budget.maxSourceBytes, budget.maxCompressedBytes]) {
+    if (limit !== undefined && (!Number.isSafeInteger(limit) || limit < 1)) throw new Error("Invalid backup read budget");
+  }
+  budget.signal?.throwIfAborted();
+  await budget.beforeRead?.();
   const source = await resolveBackupSource(path);
   if (source === null) throw new Error(`Backup does not exist: ${path}`);
-  if (!source.endsWith(".gz")) return operation(source);
+  const sourceInfo = await fileInfo(source);
+  if (sourceInfo === null) throw new Error(`Backup does not exist: ${path}`);
+  if (!source.endsWith(".gz")) {
+    if (budget.maxSourceBytes !== undefined && sourceInfo.size > budget.maxSourceBytes) throw new Error("Backup exceeds the automatic read budget");
+    budget.signal?.throwIfAborted();
+    if (budget.isolatePlain !== true) return operation(source);
+    const tempRoot = await mkdtemp(join(await realpath(dirname(source)), ".restore-"));
+    const extracted = join(tempRoot, "source.vscdb");
+    try {
+      const meter = digestMeter(sourceInfo.size);
+      const input = createReadStream(source);
+      const output = createWriteStream(extracted, { flags: "wx", mode: 0o600 });
+      await pipeline(input, meter.stream, output, ...(budget.signal === undefined ? [] : [{ signal: budget.signal }]));
+      if (meter.finish().bytes !== sourceInfo.size || !sameFile(sourceInfo, await fileInfo(source))) throw new Error("Backup changed during automatic private copy");
+      budget.signal?.throwIfAborted();
+      await budget.beforeRead?.();
+      return await operation(extracted);
+    } finally {
+      for (const suffix of ["", ...SIDECARS]) await rm(`${extracted}${suffix}`, { force: true });
+      await rmdir(tempRoot);
+    }
+  }
   const metadata = await readArchiveMetadata(source);
+  if ((budget.maxSourceBytes !== undefined && metadata.sourceBytes > budget.maxSourceBytes) ||
+    (budget.maxCompressedBytes !== undefined && sourceInfo.size > budget.maxCompressedBytes)) throw new Error("Backup exceeds the automatic extraction budget");
   const parent = await realpath(dirname(source));
   const tempRoot = await mkdtemp(join(parent, ".restore-"));
   const extracted = join(tempRoot, "source.vscdb");
   try {
-    await inflateArchive(source, metadata, extracted);
+    await inflateArchive(source, metadata, extracted, budget.signal);
+    budget.signal?.throwIfAborted();
+    await budget.beforeRead?.();
     return await operation(extracted);
   } finally {
     // Only remove names created for this extraction, never an arbitrary tree.
@@ -117,9 +155,10 @@ export interface CompressedBackupMaintenanceOptions {
   validate(path: string, contract: DatabaseContract): void;
   beforeWork(): Promise<void>;
   heartbeat(): void;
+  preserveTargets?: readonly string[];
 }
 
-function targetKey(backup: HelperBackup): string {
+function targetKey(backup: Pick<HelperBackup, "targetPath">): string {
   const path = resolve(backup.targetPath);
   return process.platform === "win32" ? path.toLowerCase() : path;
 }
@@ -250,6 +289,7 @@ export async function maintainCompressedBackups(options: CompressedBackupMainten
   });
   const known = new Map(options.backups.map(backup => [resolve(backup.backupPath), backup]));
   const groups = new Map<string, Candidate[]>();
+  const preservedTargets = new Set((options.preserveTargets ?? []).map(path => targetKey({ targetPath: path })));
   for (const name of await readdir(root)) {
     if (!/\.(vscdb|db)(\.gz)?$/.test(name)) continue;
     const path = join(root, name);
@@ -308,6 +348,10 @@ export async function maintainCompressedBackups(options: CompressedBackupMainten
       // The replacement is fully verified before the first old byte is removed.
       for (const candidate of candidates) {
         if (candidate.path === archive) continue;
+        if (preservedTargets.has(targetKey(newest.backup)) && candidate.path !== newest.path) {
+          result.backups.push({ ...candidate.backup, backupPath: candidate.path });
+          continue;
+        }
         await options.beforeWork();
         await assertRoot();
         if (!sameFile(candidate.identity, await fileInfo(candidate.path))) throw new Error(`Backup changed before cleanup: ${candidate.path}`);

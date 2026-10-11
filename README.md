@@ -19,6 +19,10 @@ Cursor Setting Sync securely synchronizes Cursor configuration, allowlisted work
 
 ## Cross-version synchronization
 
+Normal synchronization automatically rechecks deferred workspace mappings. An identical ID or uniquely matching project URI resolves without a separate command; ambiguous SSH aliases and folder names remain protected. Ready database work appears as `Queued`; work waiting only for a mapping or complete source appears as `Deferred`, with every deferral reason shown.
+
+The shutdown helper also searches extension-managed local database backups for missing chat continuation blobs using bounded, read-only lookups. It preserves the authenticated conversation core and verifies content hashes and the entire continuation closure before publishing a complete child. Partial finds or unavailable originals remain deferred. Users do not need to extract archives or run recovery scripts.
+
 Cursor versions do not need to match exactly.
 
 - File-based resources synchronize in both directions across supported Cursor versions.
