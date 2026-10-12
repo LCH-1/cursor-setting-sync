@@ -64,25 +64,27 @@ import {
   APPLY_FAILURE_BLOCK_PREFIX,
   MAX_HELPER_APPLY_WORK_BYTES,
   MAX_RUNNING_APPLY_PAYLOAD_BYTES,
+  RESTART_TO_APPLY_TITLE,
 } from "../src/constants";
-import { StateVscdbChatAdapter } from "../src/chat/stateVscdb";
+import { MAX_CHAT_HEADER_METADATA_ROWS_PER_PAGE, StateVscdbChatAdapter, portableChatCoreHash, type PortableChatSnapshotV2 } from "../src/chat/stateVscdb";
 import type { ExtensionConfiguration } from "../src/config";
 import { GitError } from "../src/platform/git";
 import { acquireFileLock } from "../src/platform/lock";
 import type { FileLock } from "../src/platform/lock";
 import type { CursorPaths } from "../src/platform/paths";
-import { sha256 } from "../src/protocol/canonical";
+import { canonicalBytes, sha256 } from "../src/protocol/canonical";
 import { LocalStateStore } from "../src/protocol/localState";
 import { EventReconciler } from "../src/protocol/reconciler";
 import { SyncRepository } from "../src/protocol/repository";
 import type { ResourceAdapter } from "../src/resources/resource";
-import type { HelperRequest } from "../src/helper/types";
+import type { HelperChange, HelperRequest } from "../src/helper/types";
 import { DEFAULT_IGNORED_SETTINGS, SettingsAdapter } from "../src/resources/settings";
 import { EMPTY_IGNORE_MATCHER } from "../src/resources/ignorePatterns";
 import { serializeCanonical } from "../src/resources/jsonc";
 import type {
   CompatibilityReport,
   LocalProjection,
+  PendingDatabaseChange,
   ResourceSnapshot,
   ResourceTip,
 } from "../src/types";
@@ -277,6 +279,58 @@ describe("conflict command graph refresh", () => {
 });
 
 describe("pending helper request work envelope", () => {
+  it("hands off four exact transient chat scan blocks only for an explicit offline retry without clearing them", () => {
+    const entries = Array.from({ length: 4 }, (_, index) => {
+      const entry = completeQueuedChat(index + 501);
+      entry.pending.blockedReason = transientChatScanBlock(entry.pending.resourceId, index >= 2);
+      return entry;
+    });
+    const repository = {
+      state: {
+        pendingDatabaseChanges: entries.map(entry => entry.pending),
+        tips: Object.fromEntries(entries.map(entry => [entry.pending.resourceId, [entry.tip]])),
+      },
+    } as unknown as SyncRepository;
+    const before = structuredClone(repository.state.pendingDatabaseChanges);
+
+    expect(pendingHelperBatch(repository).changes).toEqual([]);
+    expect(pendingHelperBatch(repository, { includeTransientFinalScanBlocks: false }).changes).toEqual([]);
+    const retry = pendingHelperBatch(repository, { includeTransientFinalScanBlocks: true });
+
+    expect(retry.changes.map(change => change.resourceId)).toEqual(entries.map(entry => entry.pending.resourceId));
+    expect(retry.changes.map(change => `${change.eventHash}#${change.changeIndex}`)).toEqual(entries.map(entry => entry.tip.versionId));
+    expect(retry.deferredForBatchLimit).toBe(0);
+    expect(repository.state.pendingDatabaseChanges).toEqual(before);
+  });
+
+  it.each([
+    "database-failure", "local-edit", "incomplete", "pending-kind", "tip-kind", "malformed-tip", "excluded", "near-match",
+  ] as const)("keeps %s protected when transient chat handoff is enabled", mode => {
+    const entry = completeQueuedChat(505);
+    entry.pending.blockedReason = transientChatScanBlock(entry.pending.resourceId);
+    if (mode === "database-failure") entry.pending.blockedReason = `${APPLY_FAILURE_BLOCK_PREFIX}: SQLite quick_check failed`;
+    if (mode === "local-edit") entry.pending.blockedReason = `${APPLY_FAILURE_BLOCK_PREFIX}: A local edit was captured before the queued database write.`;
+    if (mode === "incomplete") entry.tip.metadata = { ...entry.tip.metadata, agentKvMissingCount: 1 };
+    if (mode === "pending-kind") entry.pending.kind = "settings";
+    if (mode === "tip-kind") entry.tip.kind = "settings";
+    if (mode === "malformed-tip") entry.tip.versionId = `${"f".repeat(64)}#0`;
+    if (mode === "excluded") {
+      entry.pending.resourceId = "chat/empty-state-draft";
+      entry.pending.blockedReason = transientChatScanBlock(entry.pending.resourceId);
+    }
+    if (mode === "near-match") entry.pending.blockedReason += " Additional unrecognized failure.";
+    const repository = {
+      state: {
+        pendingDatabaseChanges: [entry.pending],
+        tips: { [entry.pending.resourceId]: [entry.tip] },
+      },
+    } as unknown as SyncRepository;
+    const before = structuredClone(repository.state);
+
+    expect(pendingHelperBatch(repository, { includeTransientFinalScanBlocks: true })).toEqual({ changes: [], deferredForBatchLimit: 0 });
+    expect(repository.state).toEqual(before);
+  });
+
   it("never sends a stale unblocked incomplete chat to the offline helper", () => {
     const resourceId = "chat/01234567-89ab-4cde-8fab-0123456789ab";
     const eventHash = "9".repeat(64);
@@ -2748,6 +2802,78 @@ describe("suppressed local snapshot metadata", () => {
 });
 
 describe("queued chat final core verification", () => {
+  it("launches an explicit offline helper when all four chats are beyond the 32-pass live verification frontier", async () => {
+    const root = await mkdtemp(join(tmpdir(), "cursor-manager-chat-verification-handoff-"));
+    temporaryRoots.push(root);
+    const extensionStorage = join(root, "storage");
+    const globalDatabase = join(root, "state.vscdb");
+    const prefixCount = MAX_CHAT_HEADER_METADATA_ROWS_PER_PAGE * 32;
+    const targetIds = Array.from({ length: 4 }, (_, index) => `00000000-0000-4000-8000-${(prefixCount + index + 1).toString(16).padStart(12, "0")}`);
+    const database = new DatabaseSync(globalDatabase);
+    try {
+      database.exec("CREATE TABLE cursorDiskKV(key TEXT UNIQUE ON CONFLICT REPLACE,value BLOB); CREATE TABLE composerHeaders(composerId TEXT PRIMARY KEY,workspaceId TEXT,createdAt INTEGER,lastUpdatedAt INTEGER,isArchived INTEGER,isSubagent INTEGER,recency INTEGER,checkpointAt INTEGER,value TEXT); BEGIN");
+      const insert = database.prepare("INSERT INTO composerHeaders VALUES (?,NULL,1,2,0,?,0,NULL,'{}')");
+      for (let index = 0; index < prefixCount; index += 1) {
+        insert.run(`00000000-0000-4000-8000-${(index + 1).toString(16).padStart(12, "0")}`, 1);
+      }
+      for (const id of targetIds) insert.run(id, 0);
+      database.exec("COMMIT");
+    } finally { database.close(); }
+    const originalHash = sha256(await readFile(globalDatabase));
+    const repository = await SyncRepository.create(join(root, "repository"), extensionStorage,
+      "a sufficiently long offline handoff test passphrase", 4 * 1024 * 1024,
+      { extensionVersion: "0.0.61", cursorVersion: "3.15.6", vscodeVersion: "1.125.0" });
+    const snapshots = targetIds.map(emptyContinuationChatSnapshot);
+    await repository.publish(snapshots, []);
+    await reconcileAndPersist(repository);
+    repository.state.pendingDatabaseChanges = snapshots.map(snapshot => {
+      const tip = repository.state.tips[snapshot.resourceId]![0]!;
+      return { resourceId: snapshot.resourceId, kind: "chat", eventHash: tip.eventHash, changeIndex: tip.changeIndex };
+    });
+    await repository.saveState();
+    const manager = createManager({
+      paths: { appRoot: root, globalDatabase, extensionStorage, helperScript: join(root, "helper.js"),
+        workspaceStorageRoot: join(root, "workspaceStorage"), profilesRoot: join(root, "profiles") } as CursorPaths,
+      configuration: { enabled: true, repositoryPath: repository.root, maxPayloadBytes: repository.maxPayloadBytes,
+        workspaceMappings: {}, syncChat: true, syncWorkspaceStorage: false, gitSync: false, effectiveIgnoredWorkspaces: [],
+        ignoredSettings: [], ignoredExtensions: [], ignoredUserFiles: [], ignoredUiStateKeys: [] } as unknown as ExtensionConfiguration,
+    });
+    const internals = manager as unknown as {
+      repository: SyncRepository;
+      masterKey: Buffer;
+      takeCommandLock(repository: SyncRepository, report: (message: string) => void): Promise<FileLock>;
+      openGitWindow(repository: SyncRepository): Promise<boolean>;
+      applyPendingRunningResources(repository: SyncRepository): Promise<void>;
+      ensureWorkspaceMappings(repository: SyncRepository): Promise<void>;
+      helper: { applyAndRestart(...args: unknown[]): Promise<void> };
+    };
+    internals.repository = repository;
+    internals.masterKey = Buffer.from(repository.masterKey);
+    const lock = { path: join(root, "test.lock"), refresh: () => undefined, release: vi.fn(async () => undefined) } satisfies FileLock;
+    internals.takeCommandLock = vi.fn(async () => lock);
+    internals.openGitWindow = vi.fn(async () => false);
+    internals.applyPendingRunningResources = vi.fn(async () => undefined);
+    internals.ensureWorkspaceMappings = vi.fn(async () => undefined);
+    vi.spyOn(manager, "syncNow").mockResolvedValue();
+    const launch = vi.spyOn(internals.helper, "applyAndRestart").mockResolvedValue();
+    const scan = vi.spyOn(StateVscdbChatAdapter.prototype, "scan");
+    try {
+      await manager.restartToApply();
+
+      expect(scan).toHaveBeenCalledTimes(32);
+      expect(launch).toHaveBeenCalledOnce();
+      const changes = launch.mock.calls[0]![2] as HelperChange[];
+      expect(changes.map(change => change.resourceId)).toEqual(snapshots.map(snapshot => snapshot.resourceId));
+      expect(changes.map(change => `${change.eventHash}#${change.changeIndex}`)).toEqual(snapshots.map(snapshot => repository.state.tips[snapshot.resourceId]![0]!.versionId));
+      expect(repository.state.pendingDatabaseChanges.map(pending => pending.blockedReason)).toEqual(snapshots.map(snapshot => transientChatScanBlock(snapshot.resourceId)));
+      expect(pendingHelperBatch(repository).changes).toEqual([]);
+      expect((await new LocalStateStore(extensionStorage).load(repository.repository.repositoryId)).pendingDatabaseChanges).toEqual(repository.state.pendingDatabaseChanges);
+      expect(sha256(await readFile(globalDatabase))).toBe(originalHash);
+      expect(await repository.countEvents()).toBe(1);
+      expect(lock.release).toHaveBeenCalledOnce();
+    } finally { manager.dispose(); }
+  });
+
   it("copies only touched projections from a large known-state map", () => {
     const projections: Record<string, LocalProjection> = {};
     for (let index = 0; index < 100_000; index += 1) {
@@ -3505,6 +3631,34 @@ function conflictTip(
 
 function settingsSnapshot(value: string) {
   return namedSettingsSnapshot("settings/default/editor.fontSize", value);
+}
+
+function transientChatScanBlock(resourceId: string, legacySuffix = false): string {
+  const reason = `${APPLY_FAILURE_BLOCK_PREFIX}: The final local verification for ${resourceId} did not finish within the bounded scan. Retry after the current synchronization completes.`;
+  return legacySuffix ? `${reason} Run "${RESTART_TO_APPLY_TITLE}" to try it again.` : reason;
+}
+
+function emptyContinuationChatSnapshot(composerId: string): ResourceSnapshot {
+  const chat: PortableChatSnapshotV2 = {
+    schemaVersion: 2, composerId,
+    header: { composerId, workspaceId: null, createdAt: 1, lastUpdatedAt: 2, isArchived: 0,
+      isSubagent: 0, recency: 0, checkpointAt: null, value: "{}" },
+    composerData: { key: `composerData:${composerId}`, valueBase64: Buffer.from("{}").toString("base64"), valueType: "text" },
+    bubbles: [], agentKv: { blobs: [], referencedIds: [], missingIds: [] },
+  };
+  const content = canonicalBytes(chat);
+  return { resourceId: `chat/${composerId}`, kind: "chat", content, semanticHash: sha256(content),
+    metadata: { composerId, chatSnapshotSchemaVersion: 2, chatCoreHash: portableChatCoreHash(chat),
+      agentKvBlobCount: 0, agentKvReferencedCount: 0, agentKvMissingCount: 0 } };
+}
+
+function completeQueuedChat(index: number): { pending: PendingDatabaseChange; tip: ResourceTip } {
+  const composerId = `00000000-0000-4000-8000-${index.toString(16).padStart(12, "0")}`;
+  const snapshot = emptyContinuationChatSnapshot(composerId);
+  const eventHash = index.toString(16).padStart(64, "0");
+  const entry = helperTip(snapshot.resourceId, eventHash, snapshot.content.byteLength);
+  return { pending: { ...entry.pending, kind: "chat" },
+    tip: { ...entry.tip, kind: "chat", semanticHash: snapshot.semanticHash, metadata: snapshot.metadata! } };
 }
 
 function namedSettingsSnapshot(resourceId: string, value: string) {

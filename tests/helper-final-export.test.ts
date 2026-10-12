@@ -51,7 +51,7 @@ import type { PortableStoreSnapshot } from "../src/chat/storeDb";
 import type { ResourceSnapshot } from "../src/types";
 import { DEFAULT_IGNORED_SETTINGS } from "../src/resources/settings";
 import { captureWorkspaceDatabaseSnapshot, parseWorkspaceDatabaseSnapshot, serializeWorkspaceDatabaseSnapshot } from "../src/helper/workspaceDatabaseMerge";
-import { applyNonGlobalChanges } from "../src/helper/resourceApply";
+import { applyNonGlobalChanges, CursorReopenedError } from "../src/helper/resourceApply";
 import { filterPortableWorkspaceRows } from "../src/resources/workspaceStatePolicy";
 
 const PASSPHRASE = "a sufficiently long final export passphrase";
@@ -382,13 +382,13 @@ describe("the helper's bounded final chat export", () => {
       .toEqual(mode === "apply-and-restart" ? ["settings"] : []);
   });
 
-  it.each(["stale", "transient", "stale-transient", "unknown-block", "failed-scan", "new-local-edit", "disabled-chat"])("revalidates an existing shutdown chat queue safely (%s)", async (mode) => {
+  it.each(["stale", "transient", "stale-transient", "unknown-block", "failed-scan", "new-local-edit", "disabled-chat", "reopened"])("revalidates an existing shutdown chat queue safely (%s)", async (mode) => {
     const fixture = await createFixture();
     const id = composerId(704);
     const resourceId = `chat/${id}`;
     insertLiveChat(fixture.database, id, "base", 1, 8);
     fixture.database.close();
-    await helperMainTesting.exportFinalChanges(fixture.request, fixture.repository, () => {}, true);
+    const initialExport = await helperMainTesting.exportFinalChanges(fixture.request, fixture.repository, () => {}, true);
     const before = structuredClone(fixture.repository.state.projections[resourceId]!);
     const peer = await SyncRepository.open(fixture.request.repositoryRoot,
       join(fixture.request.storageRoot, "peer"), PASSPHRASE, MAX_PAYLOAD_BYTES,
@@ -413,6 +413,23 @@ describe("the helper's bounded final chat export", () => {
     fixture.repository.state.pendingDatabaseChanges = [{ resourceId, kind: "chat", eventHash: queuedVersion.split("#")[0]!, changeIndex: 0,
       ...(mode === "stale" ? {} : { blockedReason }) }];
     await fixture.repository.saveState();
+    if (mode === "reopened") {
+      const pendingBefore = structuredClone(fixture.repository.state.pendingDatabaseChanges);
+      const eventsBefore = await fixture.repository.countEvents();
+      const tipsBefore = structuredClone(fixture.repository.state.tips[resourceId]);
+      const localBefore = await readFile(fixture.request.paths.globalDatabase);
+      const cursorReopened = new CursorReopenedError("Cursor reopened before retrying the blocked chat.");
+      const guard = vi.fn(async () => { throw cursorReopened; });
+      await expect(helperMainTesting.settleOfflineChatChanges(fixture.request, fixture.repository,
+        initialExport, guard, () => {})).rejects.toBe(cursorReopened);
+      expect(guard).toHaveBeenCalledOnce();
+      expect(fixture.repository.state.pendingDatabaseChanges).toEqual(pendingBefore);
+      expect(fixture.repository.state.tips[resourceId]).toEqual(tipsBefore);
+      expect(fixture.repository.state.projections[resourceId]).toEqual(before);
+      expect(await fixture.repository.countEvents()).toBe(eventsBefore);
+      expect(await readFile(fixture.request.paths.globalDatabase)).toEqual(localBefore);
+      return;
+    }
     if (mode === "new-local-edit" || mode === "disabled-chat") {
       const local = new DatabaseSync(fixture.request.paths.globalDatabase);
       local.prepare("UPDATE cursorDiskKV SET value=? WHERE key=?").run(JSON.stringify({ text: "a final local edit" }), `bubbleId:${id}:bubble-${id}`);

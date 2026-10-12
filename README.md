@@ -23,6 +23,10 @@ Normal synchronization automatically rechecks deferred workspace mappings. An id
 
 The shutdown helper also searches extension-managed local database backups for missing chat continuation blobs using bounded, read-only lookups. It preserves the authenticated conversation core and verifies content hashes and the entire continuation closure before publishing a complete child. Partial finds or unavailable originals remain deferred. Users do not need to extract archives or run recovery scripts.
 
+When queued conversations exceed the live verification scan limit, **Sync & Apply Now** hands them to the shutdown helper for fresh verification with Cursor closed. The live deferral remains in place until the helper verifies the current version; missing data, local edits, and other apply failures stay protected.
+
+For large conversations, a verified unchanged core with missing local continuation data preserves the synchronized original. The helper clears that specific warning only after applying a complete authenticated version and checking the actual database core and continuation closure again.
+
 Cursor versions do not need to match exactly.
 
 - File-based resources synchronize in both directions across supported Cursor versions.

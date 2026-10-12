@@ -2,7 +2,7 @@ import type { DatabaseSync } from "../platform/sqlite";
 import { openDatabase } from "../platform/sqlite";
 import { createHash } from "node:crypto";
 import { MAX_HELPER_SINGLE_CHAT_BYTES } from "../constants";
-import { captureChunkedChat, chunkedChatMetadata, CHUNKED_CHAT_MAX_ROWS, type ChatChunkStore, type ChunkedChatManifest } from "./chunked";
+import { captureChunkedChat, chunkedChatMetadata, CHAT_CHUNK_BYTES, CHUNKED_CHAT_MAX_ROWS, type ChatChunkStore, type ChunkedChatManifest } from "./chunked";
 import { open } from "node:fs/promises";
 import type {
   LocalProjection,
@@ -246,12 +246,14 @@ interface OversizedSettlementOverflow {
 
 type ChatCapture =
   | { kind: "chunked"; manifest: ChunkedChatManifest }
+  | { kind: "observed-core"; warning: string }
   | { kind: "missing" }
   | {
       kind: "unchanged";
       notice?: string;
       /** The durable projection flag remains set for the next bounded pass. */
       agentKvRecaptureDeferred?: true;
+      continuationVerified?: true;
     }
   | { kind: "incomplete" }
   | { kind: "pruned"; had: number; has: number }
@@ -270,6 +272,7 @@ type ChatCapture =
       snapshot: PortableChatSnapshot;
       coreHash: string;
       agentKvRecaptureAttempted?: boolean;
+      continuationVerified?: true;
       notice?: string;
     };
 
@@ -355,6 +358,8 @@ export interface StateVscdbChatAdapterOptions {
    */
   forceCoreVerificationResourceIds?: readonly string[];
   observeUnchangedCoreResourceIds?: readonly string[];
+  /** Narrow cache-bound test seam; production keeps the fixed maximum. */
+  maxIncompleteCoreObservations?: number;
 }
 
 export function isPortableChatSnapshotV2(
@@ -645,6 +650,17 @@ export class StateVscdbChatAdapter implements ResourceAdapter {
   /** One-shot exact verifications requested by the offline helper. */
   private readonly forcedCoreVerificationResourceIds: Set<string>;
   private readonly observedCoreResourceIds = new Set<string>();
+  private readonly incompleteCoreObservations = new Map<string, {
+    databaseFingerprint: string;
+    projectionFingerprint: string;
+    warning: string;
+  }>();
+  private readonly overflowIncompleteCoreObservations = new Map<string, {
+    databaseFingerprint: string;
+    projectionFingerprint: string;
+  }>();
+  private untrackedIncompleteCoreObservations = false;
+  private readonly maxIncompleteCoreObservations: number;
   /** Bounded newest-first graph preference learned once on a fresh adapter. */
   private initialGraphPriorityResourceIds: Set<string> | null = null;
   private initialGraphPriorityLoaded = false;
@@ -653,6 +669,12 @@ export class StateVscdbChatAdapter implements ResourceAdapter {
     private readonly paths: CursorPaths,
     private readonly options: StateVscdbChatAdapterOptions = {},
   ) {
+    this.maxIncompleteCoreObservations = options.maxIncompleteCoreObservations ?? MAX_CHAT_PROJECTION_FINGERPRINT_MEMO;
+    if (!Number.isSafeInteger(this.maxIncompleteCoreObservations) ||
+        this.maxIncompleteCoreObservations <= 0 ||
+        this.maxIncompleteCoreObservations > MAX_CHAT_PROJECTION_FINGERPRINT_MEMO) {
+      throw new Error("The incomplete chat core observation limit must fit within the fixed cache bound.");
+    }
     const maxProgressDatabaseGenerationRestarts =
       options.maxProgressDatabaseGenerationRestarts ?? Number.MAX_SAFE_INTEGER;
     if (
@@ -693,6 +715,11 @@ export class StateVscdbChatAdapter implements ResourceAdapter {
       return;
     }
     this.maxPayloadBytes = maxPayloadBytes;
+    for (const observations of [this.incompleteCoreObservations, this.overflowIncompleteCoreObservations]) {
+      for (const resourceId of observations.keys()) {
+        this.forcedCoreVerificationResourceIds.add(resourceId);
+      }
+    }
     // The same bytes may be publishable under the new policy. Re-queue only
     // the lightweight identity: the next scan reconstructs from SQLite rather
     // than retaining a potentially hundreds-of-megabytes Buffer in memory.
@@ -880,6 +907,14 @@ export class StateVscdbChatAdapter implements ResourceAdapter {
     const databaseFingerprint = await stateVscdbFingerprint(
       this.paths.globalDatabase,
     );
+    for (const observations of [this.incompleteCoreObservations, this.overflowIncompleteCoreObservations]) {
+      for (const [resourceId, observation] of observations) {
+        if (observation.databaseFingerprint !== databaseFingerprint ||
+            observation.projectionFingerprint !== projectionObservationFingerprint(known[resourceId])) {
+          this.forcedCoreVerificationResourceIds.add(resourceId);
+        }
+      }
+    }
     let repositoryAcknowledged = false;
     for (const [resourceId, settlement] of this.oversizedSettlements) {
       const projection = known[resourceId];
@@ -902,7 +937,9 @@ export class StateVscdbChatAdapter implements ResourceAdapter {
         (projection.semanticHash === pending.semanticHash ||
           projection.retainedLocalHash === pending.semanticHash)
       ) {
-        acknowledgedPendingSnapshots.add(resourceId);
+        if (pending.databaseFingerprint === databaseFingerprint) {
+          acknowledgedPendingSnapshots.add(resourceId);
+        }
         this.pendingSnapshots.delete(resourceId);
         this.advanceScanProgress();
         repositoryAcknowledged = true;
@@ -938,7 +975,7 @@ export class StateVscdbChatAdapter implements ResourceAdapter {
       return {
         snapshots: [],
         deletions: [],
-        warnings: [],
+        warnings: this.incompleteCoreObservationWarnings(),
         notices: [...settledScan.notices],
       };
     }
@@ -1162,7 +1199,7 @@ export class StateVscdbChatAdapter implements ResourceAdapter {
             this.pendingBubbleCountMismatches.has(resourceId) ||
             (settlement === undefined &&
               (this.forcedCoreVerificationResourceIds.has(resourceId) ||
-                projection?.requiresAgentKvRecapture === true));
+                (projection?.requiresAgentKvRecapture === true && !acknowledgedPendingSnapshots.has(resourceId))));
           const sourceBubbleCount =
             settlement?.sourceBubbleCount ??
             (projection?.kind === "chat"
@@ -1249,7 +1286,8 @@ export class StateVscdbChatAdapter implements ResourceAdapter {
           headers.reduce((count, rawHeader) => {
             const composerId = composerIdText(rawHeader.composerId);
             return composerId !== null &&
-              known[`chat/${composerId}`]?.requiresAgentKvRecapture === true
+              known[`chat/${composerId}`]?.requiresAgentKvRecapture === true &&
+              !acknowledgedPendingSnapshots.has(`chat/${composerId}`)
               ? count + 1
               : count;
           }, 0),
@@ -1407,7 +1445,7 @@ export class StateVscdbChatAdapter implements ResourceAdapter {
         const exactCoreVerificationRequired =
           settlement === undefined &&
           (this.forcedCoreVerificationResourceIds.has(resourceId) ||
-            projection?.requiresAgentKvRecapture === true);
+            (projection?.requiresAgentKvRecapture === true && !acknowledgedPendingSnapshots.has(resourceId)));
         if (
           settlement !== undefined &&
           settlement.sourceHeaderMetadataFingerprint ===
@@ -1578,6 +1616,7 @@ export class StateVscdbChatAdapter implements ResourceAdapter {
               : MAX_CHAT_INTERACTIVE_CAPTURE_BYTES,
             this.observedCoreResourceIds.has(resourceId),
             this.chunkStore,
+            this.incompleteCoreObservations.has(resourceId) || this.overflowIncompleteCoreObservations.has(resourceId),
           );
           // Deep verification can materialize several megabytes of SQLite
           // text and canonical JSON for one conversation. Yield between those
@@ -1604,6 +1643,35 @@ export class StateVscdbChatAdapter implements ResourceAdapter {
         if (deepVerification) {
           processedDeepVerificationIds.add(resourceId);
         }
+        if (captured.kind === "observed-core") {
+          if (this.incompleteCoreObservations.has(resourceId) ||
+              this.incompleteCoreObservations.size < this.maxIncompleteCoreObservations) {
+            this.incompleteCoreObservations.set(resourceId, {
+              databaseFingerprint,
+              projectionFingerprint: projectionObservationFingerprint(projection),
+              warning: captured.warning,
+            });
+            this.overflowIncompleteCoreObservations.delete(resourceId);
+          } else if (this.overflowIncompleteCoreObservations.has(resourceId) ||
+              this.overflowIncompleteCoreObservations.size < this.maxIncompleteCoreObservations) {
+            this.overflowIncompleteCoreObservations.set(resourceId, {
+              databaseFingerprint,
+              projectionFingerprint: projectionObservationFingerprint(projection),
+            });
+          } else {
+            this.untrackedIncompleteCoreObservations = true;
+          }
+        } else if ((captured.kind === "chunked" && captured.manifest.continuationComplete) ||
+            ((captured.kind === "unchanged" || captured.kind === "captured") && captured.continuationVerified === true)) {
+          this.incompleteCoreObservations.delete(resourceId);
+          this.overflowIncompleteCoreObservations.delete(resourceId);
+        } else {
+          const observation = this.incompleteCoreObservations.get(resourceId) ?? this.overflowIncompleteCoreObservations.get(resourceId);
+          if (observation !== undefined) {
+            observation.databaseFingerprint = databaseFingerprint;
+            observation.projectionFingerprint = projectionObservationFingerprint(projection);
+          }
+        }
         if (captured.kind === "missing") {
           this.oversizedSettlements.delete(resourceId);
           this.pendingBubbleCountMismatches.delete(resourceId);
@@ -1613,8 +1681,8 @@ export class StateVscdbChatAdapter implements ResourceAdapter {
         if ("notice" in captured && captured.notice !== undefined) {
           notices.push(`${composerId}: ${captured.notice}`);
         }
-        if (captured.kind === "unchanged") {
-          if (captured.agentKvRecaptureDeferred === true) {
+        if (captured.kind === "unchanged" || captured.kind === "observed-core") {
+          if (captured.kind === "unchanged" && captured.agentKvRecaptureDeferred === true) {
             // No graph slot was available after honoring earlier durable
             // repair requests. Keep this exact ID outstanding and leave the
             // metadata/body cursor before it, so the next bounded pass reaches it first
@@ -2072,6 +2140,11 @@ export class StateVscdbChatAdapter implements ResourceAdapter {
               ) &&
               this.forcedCoreVerificationResourceIds.delete(resourceId)
             ) {
+              const observation = this.incompleteCoreObservations.get(resourceId) ?? this.overflowIncompleteCoreObservations.get(resourceId);
+              if (observation !== undefined) {
+                observation.databaseFingerprint = databaseFingerprint;
+                observation.projectionFingerprint = projectionObservationFingerprint(known[resourceId]);
+              }
               this.advanceScanProgress();
             }
           }
@@ -2144,13 +2217,13 @@ export class StateVscdbChatAdapter implements ResourceAdapter {
       // the database; snapshots remain safe to publish from per-chat read
       // transactions and are rechecked by semantic hash downstream.
       deletions: databaseStable ? candidateDeletions : [],
-      warnings,
+      warnings: [...new Set([...warnings, ...this.incompleteCoreObservationWarnings()])],
       notices,
     };
     const scanIsQuiet =
       result.snapshots.length === 0 &&
       result.deletions.length === 0 &&
-      result.warnings.length === 0 &&
+      warnings.length === 0 &&
       !captureWorkDeferred;
     let stableObservation: SettledChatScan | null = null;
     if (databaseStable) {
@@ -2181,6 +2254,18 @@ export class StateVscdbChatAdapter implements ResourceAdapter {
     if (this.scanProgressRevision < Number.MAX_SAFE_INTEGER) {
       this.scanProgressRevision += 1;
     }
+  }
+
+  private incompleteCoreObservationWarnings(): string[] {
+    return [
+      ...[...this.incompleteCoreObservations.values()].map(observation => observation.warning),
+      ...(this.overflowIncompleteCoreObservations.size > 0
+        ? ["The last local continuation checks found missing data beyond the bounded observation cache; verification is still needed and the synchronized originals were preserved."]
+        : []),
+      ...(this.untrackedIncompleteCoreObservations
+        ? ["Earlier local continuation checks found missing data beyond both bounded observation caches; those historical observations still need verification and the synchronized originals were preserved."]
+        : []),
+    ];
   }
 
   private prepareHeaderProgressEpoch(
@@ -2621,6 +2706,7 @@ async function captureChat(
   captureWorkLimit = MAX_CHAT_INTERACTIVE_CAPTURE_BYTES,
   observeUnchangedCore = false,
   chunkStore?: ChatChunkStore,
+  forceContinuationVerification = false,
 ): Promise<ChatCapture> {
   database.exec("BEGIN");
   try {
@@ -2668,14 +2754,25 @@ async function captureChat(
       const manifest = await captureChunkedChat(database, header, chunkStore!);
       resolveInitialGraphPriority(agentKvBudget, resourceId);
       database.exec("COMMIT");
-      if (manifest.continuationComplete && projection?.requiresAgentKvRecapture !== true &&
-          (projection?.sourceBubbleCount ?? 0) > MAX_CHAT_CORE_METADATA_ROWS &&
-          projection?.sourceBubbleCount === manifest.bubbleCount && projection.sourceChatCoreHash === manifest.chatCoreHash) {
-        rememberObservedChatSource(projection, header.lastUpdatedAt, manifest.bubbleCount, manifest.chatCoreHash, portableHeaderFingerprint(header));
-        return { kind: "unchanged" };
+      const headerFingerprint = portableHeaderFingerprint(header);
+      if (projection?.kind === "chat" &&
+          (manifest.continuationComplete ||
+            (typeof projection.versionId === "string" && projection.versionId.length > 0)) &&
+          projection.requiresAgentKvRecapture !== true &&
+          projection.sourceBubbleCount === manifest.bubbleCount &&
+          projection.sourceChatCoreHash === manifest.chatCoreHash &&
+          projection.sourceHeaderFingerprint === headerFingerprint) {
+        rememberObservedChatSource(projection, header.lastUpdatedAt, manifest.bubbleCount,
+          manifest.chatCoreHash, headerFingerprint);
+        return manifest.continuationComplete
+          ? { kind: "unchanged", continuationVerified: true }
+          : { kind: "observed-core", warning: chunkedCoreObservationWarning(resourceId) };
       }
       return { kind: "chunked", manifest };
     };
+    if (forceContinuationVerification && chunkStore !== undefined) {
+      return await captureChunks();
+    }
     if (chunkStore !== undefined && !forceCapture && projection?.requiresAgentKvRecapture !== true &&
         projection?.sourceTimestamp === header.lastUpdatedAt && projection.sourceBubbleCount === boundedBubbleCount &&
         projection.sourceBubbleCount > MAX_CHAT_CORE_METADATA_ROWS) {
@@ -2755,6 +2852,8 @@ async function captureChat(
         database.exec("COMMIT");
         return oversized;
       }
+      const chunkLimit = chunkStore === undefined ? 0 : Math.min(CHAT_CHUNK_BYTES, chunkStore.maxPayloadBytes);
+      let coreFitsChunks = chunkStore !== undefined && portableComposerHeaderCanonicalByteLength(header) + 1_024 <= chunkLimit;
       const coreByteLength = portableChatCoreByteLength(
         header,
         composerDataMetadata,
@@ -2762,12 +2861,18 @@ async function captureChat(
           ...bubbleRange,
         ) as Iterable<RawKvMetadata>,
         onCoreMetadataRow,
+        metadata => {
+          if (metadata.valueBytes > CHAT_CHUNK_BYTES || portableKvRowByteLength(metadata) + 257 > chunkLimit) {
+            coreFitsChunks = false;
+          }
+        },
       );
       coreByteLengthForGraphBudget = coreByteLength;
       if (
         rawCoreLowerBound > maxPayloadBytes ||
         coreByteLength > maxPayloadBytes
       ) {
+        if (coreFitsChunks) { return await captureChunks(); }
         const coreHash = await streamPortableChatCoreHash(
           statements.valueChunk,
           header,
@@ -2937,6 +3042,9 @@ async function captureChat(
       kind: "captured",
       snapshot,
       coreHash: core.coreHash,
+      ...(agentKv.kind === "v2" && agentKv.continuationComplete
+        ? { continuationVerified: true as const }
+        : {}),
       ...(projection?.requiresAgentKvRecapture === true
         ? { agentKvRecaptureAttempted: true }
         : {}),
@@ -2971,13 +3079,19 @@ function projectionRepresentsChatCore(
   );
 }
 
+export function chunkedCoreObservationWarning(resourceId: string): string {
+  return `${resourceId}: the last local continuation check found missing data; the verified core was unchanged, so the synchronized original was preserved.`;
+}
+
 function portableChatCoreByteLength(
   header: PortableComposerHeader,
   composerData: RawKvMetadata,
   bubbles: Iterable<RawKvMetadata>,
   onMetadataRow?: () => void,
+  onNormalizedMetadata?: (metadata: PortableKvMetadata) => void,
 ): number {
   const composerMetadata = normalizeKvMetadata(composerData);
+  onNormalizedMetadata?.(composerMetadata);
   let bytes = Buffer.byteLength('{"bubbles":[');
   let bubbleCount = 0;
   for (const bubble of bubbles) {
@@ -2985,7 +3099,9 @@ function portableChatCoreByteLength(
     if (bubbleCount > 0) {
       bytes += 1;
     }
-    bytes += portableKvRowByteLength(normalizeKvMetadata(bubble));
+    const bubbleMetadata = normalizeKvMetadata(bubble);
+    onNormalizedMetadata?.(bubbleMetadata);
+    bytes += portableKvRowByteLength(bubbleMetadata);
     bubbleCount += 1;
   }
   bytes += Buffer.byteLength('],"composerData":');
@@ -3309,7 +3425,7 @@ function appendRawConversationState(
 }
 
 type AgentKvCapture =
-  | { kind: "v2"; payload: PortableAgentKvPayload }
+  | { kind: "v2"; payload: PortableAgentKvPayload; continuationComplete: boolean }
   | { kind: "fallback"; notice: string };
 
 async function captureAgentKvPayload(
@@ -3349,6 +3465,7 @@ async function captureAgentKvPayload(
     }
     return {
       kind: "v2",
+      continuationComplete: true,
       payload: { blobs: [], referencedIds: [], missingIds: [] },
     };
   }
@@ -3420,6 +3537,7 @@ async function captureAgentKvPayload(
   const missingIds = [...walked.unavailableIds].sort();
   return {
     kind: "v2",
+    continuationComplete: walked.complete,
     payload: { blobs, referencedIds, missingIds },
   };
 }
@@ -3535,7 +3653,7 @@ function rememberObservedChatSource(
  * deliberately absent: readers update it for lock coordination without
  * changing durable data, which would defeat the idle fast path.
  */
-async function stateVscdbFingerprint(databasePath: string): Promise<string> {
+export async function stateVscdbFingerprint(databasePath: string): Promise<string> {
   const [database, wal] = await Promise.all([
     fileFingerprint(databasePath, false, 100),
     fileFingerprint(`${databasePath}-wal`, true, 32),

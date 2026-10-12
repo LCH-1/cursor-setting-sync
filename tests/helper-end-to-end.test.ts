@@ -10,7 +10,7 @@ import { EventReconciler } from "../src/protocol/reconciler";
 import { restoreDatabaseBackup } from "../src/helper/database";
 import { withReadableBackup } from "../src/helper/compressedBackups";
 import { canonicalBytes, sha256 } from "../src/protocol/canonical";
-import { portableChatCoreHash, StateVscdbChatAdapter } from "../src/chat/stateVscdb";
+import { MAX_CHAT_CORE_METADATA_ROWS, MAX_CHAT_HEADER_METADATA_ROWS_PER_PAGE, portableChatCoreHash, StateVscdbChatAdapter, type PortableChatSnapshotV2 } from "../src/chat/stateVscdb";
 import { captureChunkedChat, chunkedChatMetadata, CHAT_CHUNK_BYTES } from "../src/chat/chunked";
 import { pathExists, readJsonFile, writeJsonAtomic } from "../src/platform/files";
 import type { HelperChange, HelperRequest, HelperResult } from "../src/helper/types";
@@ -20,6 +20,8 @@ import { parseCursorProcessIds } from "../src/platform/compatibility";
 import { INCOMPLETE_CHAT_CONTINUATION_BLOCK_REASON } from "../src/sync/chatContinuationPolicy";
 import { buildChatTipEnrichmentCandidateIndex } from "../src/chat/enrichment";
 import { extractCursorSchema, findCursorSchemaGaps, validateCursorSnapshot, type CursorSchemaSnapshot } from "../src/monitor/cursorSchema";
+import { APPLY_FAILURE_BLOCK_PREFIX, OBJECT_EXTENSION, RESTART_TO_APPLY_TITLE } from "../src/constants";
+import { finalChatScanFailureDetail } from "../src/sync/chatVerificationPolicy";
 
 /**
  * Drives the built `dist/helper.js` the way the extension does - a request file
@@ -54,12 +56,56 @@ function cursorIsRunning(): boolean {
             "/FO",
             "CSV",
             "/NH",
-          ]).toString()
-        : execFileSync("ps", ["-axo", "pid=,comm="]).toString();
-    return parseCursorProcessIds(listing, process.platform).length > 0;
+          ], { windowsHide: true, timeout: 10_000, stdio: ["ignore", "pipe", "pipe"] }).toString()
+        : execFileSync("ps", ["-axo", "pid=,comm="], { timeout: 10_000, stdio: ["ignore", "pipe", "pipe"] }).toString();
+    const pids = parseCursorProcessIds(listing, process.platform);
+    if (process.platform !== "win32" || pids.length === 0) return pids.length > 0;
+    let classification: string | null = null;
+    try {
+      classification = execFileSync("powershell", [
+        "-NoProfile", "-NonInteractive", "-Command",
+        "Get-CimInstance Win32_Process -Filter \"Name='Cursor.exe'\" | Select-Object ProcessId,CommandLine | ConvertTo-Json -Compress",
+      ], { windowsHide: true, timeout: 15_000, stdio: ["ignore", "pipe", "pipe"] }).toString();
+    } catch { /* An unclassified survivor keeps counting. */ }
+    return survivingCursorProcessIds(pids, classification).length > 0;
   } catch {
     return true;
   }
+}
+
+function survivingCursorProcessIds(pids: readonly number[], classification: string | null): number[] {
+  if (classification === null) return [...pids];
+  let value: unknown;
+  try { value = JSON.parse(classification); } catch { return [...pids]; }
+  const rows: unknown[] = Array.isArray(value) ? value : [value];
+  const commands = new Map<number, string | null>();
+  for (const row of rows) {
+    if (typeof row !== "object" || row === null || Array.isArray(row) ||
+      !("ProcessId" in row) || typeof row.ProcessId !== "number" ||
+      !Number.isSafeInteger(row.ProcessId) || row.ProcessId <= 0) return [...pids];
+    commands.set(row.ProcessId, commands.has(row.ProcessId) ? null :
+      "CommandLine" in row && typeof row.CommandLine === "string" ? row.CommandLine : null);
+  }
+  return pids.filter(pid => !isExactCrashpadCommand(commands.get(pid)));
+}
+
+function isExactCrashpadCommand(command: string | null | undefined): boolean {
+  if (command == null || command.includes('\\"')) return false;
+  const words: string[] = [];
+  let quoted = false;
+  let word = "";
+  for (const character of command) {
+    if (character === '"') quoted = !quoted;
+    else if (/\s/.test(character) && !quoted) {
+      if (word !== "") words.push(word);
+      word = "";
+    } else word += character;
+  }
+  if (quoted) return false;
+  if (word !== "") words.push(word);
+  if (words.length < 2 || !/^(?:.*[\\/])?Cursor\.exe$/i.test(words[0]!)) return false;
+  const types = words.slice(1).filter(argument => argument.startsWith("--type="));
+  return types.length === 1 && types[0] === "--type=crashpad-handler";
 }
 
 const releaseRun =
@@ -73,6 +119,34 @@ const describeBuilt = runnable ? describe : describe.skip;
 // A release run has to opt in and then cannot miss a skipped-because-missing
 // bundle; a running Cursor is still a legitimate reason to skip.
 describe("helper end-to-end prerequisites", () => {
+  it("excludes only a positively classified crashpad from the tasklist survivors", () => {
+    const classified = JSON.stringify([
+      { ProcessId: 11, CommandLine: '"C:\\Cursor\\Cursor.exe" --type=crashpad-handler --user-data-dir="C:\\fixture data"' },
+      { ProcessId: 12, CommandLine: '"C:\\Cursor\\Cursor.exe" --type=renderer' },
+      { ProcessId: 13, CommandLine: '"C:\\Cursor\\Cursor.exe"' },
+      { ProcessId: 14, CommandLine: '"C:\\Cursor\\Cursor.exe" --type=crashpad-handler-extra' },
+      { ProcessId: 15, CommandLine: '"C:\\Cursor\\Cursor.exe" --user-data-dir="C:\\ --type=crashpad-handler "' },
+      { ProcessId: 16, CommandLine: '"C:\\Cursor\\Cursor.exe" --type=crashpad-handler --type=renderer' },
+    ]);
+    expect(survivingCursorProcessIds([11, 12, 13, 14, 15, 16, 17], classified)).toEqual([12, 13, 14, 15, 16, 17]);
+    expect(survivingCursorProcessIds([11], JSON.stringify({ ProcessId: 11,
+      CommandLine: '"C:\\Cursor\\Cursor.exe" --type=crashpad-handler' }))).toEqual([]);
+  });
+
+  it.each([null, "", "invalid", "null", "[]", JSON.stringify({ ProcessId: "11", CommandLine: "--type=crashpad-handler" })])(
+    "keeps all survivors when CIM classification is missing or invalid (%s)", classification => {
+      expect(survivingCursorProcessIds([11, 12], classification)).toEqual([11, 12]);
+    });
+
+  it("keeps survivors whose command line is unreadable or ambiguously classified", () => {
+    expect(survivingCursorProcessIds([11, 12, 13, 14], JSON.stringify([
+      { ProcessId: 11, CommandLine: null },
+      { ProcessId: 12, CommandLine: '"C:\\Cursor\\Cursor.exe" --type=crashpad-handler' },
+      { ProcessId: 12, CommandLine: '"C:\\Cursor\\Cursor.exe" --type=renderer' },
+      { ProcessId: 13, CommandLine: '"C:\\Cursor\\Cursor.exe --type=crashpad-handler' },
+    ]))).toEqual([11, 12, 13, 14]);
+  });
+
   it("has the built bundle when a release run demands it", () => {
     if (!releaseRun || existsSync(HELPER)) {
       return;
@@ -187,6 +261,287 @@ describe.skipIf(!existsSync(HELPER))("live helper, end to end", () => {
 });
 
 describeBuilt("the offline helper, end to end", () => {
+  it("restores a locally pruned chunked continuation without publishing an incomplete replacement or repeating the apply", async () => {
+    const f = await createFixture();
+    await createSupportedCursorInstallation(f);
+    const resourceId = `chat/${COMPOSER}`;
+    const header = { ...chatSnapshot().header, value: "{}" };
+    const leaf = Buffer.alloc(0);
+    const leafId = sha256(leaf);
+    const leafKey = `agentKv:blob:${leafId}`;
+    const active = JSON.stringify({ conversationState:
+      `~${Buffer.concat([Buffer.from([10, 32]), Buffer.from(leafId, "hex")]).toString("base64")}`,
+    });
+    const coreRowsHash = (database: DatabaseSync) => sha256(canonicalBytes(database.prepare(
+      "SELECT key, typeof(value) AS storage, value FROM cursorDiskKV WHERE key=? OR key LIKE ? ORDER BY key",
+    ).all(`composerData:${COMPOSER}`, `bubbleId:${COMPOSER}:%`)));
+    const source = new DatabaseSync(f.databasePath);
+    let manifest;
+    let originalCoreRowsHash;
+    try {
+      source.exec("BEGIN");
+      source.prepare("INSERT INTO composerHeaders VALUES (?,NULL,1,2,0,0,0,NULL,?)").run(COMPOSER, header.value);
+      const insert = source.prepare("INSERT INTO cursorDiskKV VALUES (?,?)");
+      insert.run(`composerData:${COMPOSER}`, JSON.stringify({ fullConversationHeadersOnly: [{ bubbleId: "active" }] }));
+      insert.run(`bubbleId:${COMPOSER}:active`, active);
+      for (let index = 0; index < MAX_CHAT_CORE_METADATA_ROWS; index++) {
+        insert.run(`bubbleId:${COMPOSER}:inactive-${index}`, "{}");
+      }
+      insert.run(leafKey, leaf);
+      source.exec("COMMIT");
+      originalCoreRowsHash = coreRowsHash(source);
+      source.exec("BEGIN");
+      manifest = await captureChunkedChat(source, header, f.repository);
+      source.exec("ROLLBACK");
+      expect(manifest).toMatchObject({ schemaVersion: 3, bubbleCount: MAX_CHAT_CORE_METADATA_ROWS + 1,
+        agentKvBlobCount: 1, agentKvMissingCount: 0, continuationComplete: true });
+      expect(source.prepare("DELETE FROM cursorDiskKV WHERE key=?").run(leafKey).changes).toBe(1);
+      expect(coreRowsHash(source)).toBe(originalCoreRowsHash);
+    } finally { source.close(); }
+    const content = canonicalBytes(manifest);
+    const headerFingerprint = sha256(canonicalBytes(header));
+    await f.repository.publish([{ resourceId, kind: "chat", content, semanticHash: sha256(content), parents: [],
+      metadata: { ...chunkedChatMetadata(manifest), headerFingerprint } }], []);
+    new EventReconciler().reconcile(await f.repository.listEvents(), f.repository.state, null);
+    const tip = structuredClone(f.repository.state.tips[resourceId]![0]!);
+    f.repository.state.projections[resourceId] = { resourceId, kind: "chat", versionId: tip.versionId,
+      semanticHash: tip.semanticHash, payloadObjectId: tip.payload!.objectId, sourceTimestamp: header.lastUpdatedAt,
+      sourceBubbleCount: manifest.bubbleCount, sourceChatCoreHash: manifest.chatCoreHash,
+      sourceHeaderFingerprint: headerFingerprint };
+    f.repository.state.pendingDatabaseChanges = [{ resourceId, kind: "chat", eventHash: tip.eventHash,
+      changeIndex: tip.changeIndex, blockedReason: `${APPLY_FAILURE_BLOCK_PREFIX}: ${finalChatScanFailureDetail(resourceId)}` }];
+    f.request.changes = [{ ...tip, resourceId }];
+    await f.repository.saveState();
+    const chatEventHashes = async () => (await f.repository.listEvents())
+      .filter(event => event.manifest.changes.some(change => change.resourceId === resourceId))
+      .map(event => event.eventHash).sort();
+    const chatEventsBefore = await chatEventHashes();
+    const first = await runHelper(f);
+    expect(first.success, first.error ?? "").toBe(true);
+    expect(first.error).toBeNull();
+    expect(first.applied).toEqual([resourceId]);
+    expect(first.warnings).toEqual([]);
+    expect(first.backupPath).not.toBeNull();
+    await f.repository.refreshState();
+    expect(f.repository.state.pendingDatabaseChanges).toEqual([]);
+    expect(f.repository.state.conflicts).toEqual([]);
+    expect(f.repository.state.tips[resourceId]).toEqual([tip]);
+    expect(await chatEventHashes()).toEqual(chatEventsBefore);
+    expect(f.repository.state.projections[resourceId]).toMatchObject({ versionId: tip.versionId,
+      semanticHash: tip.semanticHash, sourceChatCoreHash: manifest.chatCoreHash,
+      sourceBubbleCount: manifest.bubbleCount });
+    const restored = new DatabaseSync(f.databasePath, { readOnly: true });
+    try {
+      restored.exec("BEGIN");
+      expect(restored.prepare("SELECT value, typeof(value) AS storage FROM cursorDiskKV WHERE key=?").get(leafKey))
+        .toMatchObject({ value: new Uint8Array(0), storage: "blob" });
+      expect(restored.prepare("SELECT * FROM composerHeaders WHERE composerId=?").get(COMPOSER)).toEqual(header);
+      expect(coreRowsHash(restored)).toBe(originalCoreRowsHash);
+      const actual = await captureChunkedChat(restored, header, f.repository);
+      restored.exec("ROLLBACK");
+      expect(actual).toMatchObject({ chatCoreHash: manifest.chatCoreHash, bubbleCount: manifest.bubbleCount,
+        continuationComplete: true, agentKvBlobCount: 1, agentKvMissingCount: 0 });
+    } finally { restored.close(); }
+    await withReadableBackup(first.backupPath!, async path => {
+      const before = new DatabaseSync(path, { readOnly: true });
+      try {
+        expect(before.prepare("SELECT key FROM cursorDiskKV WHERE key=?").get(leafKey)).toBeUndefined();
+        expect(coreRowsHash(before)).toBe(originalCoreRowsHash);
+      } finally { before.close(); }
+    });
+    f.request.mode = "final-export";
+    f.request.requestId = "11111111-2222-4333-8444-555555555556";
+    f.request.createdAt = new Date().toISOString();
+    f.request.changes = [];
+    f.requestPath = join(f.request.storageRoot, `helper-request-${f.request.requestId}.json`);
+    const second = await runHelper(f);
+    expect(second).toMatchObject({ success: true, error: null, applied: [], warnings: [] });
+    await f.repository.refreshState();
+    expect(f.repository.state.pendingDatabaseChanges).toEqual([]);
+    expect(f.repository.state.tips[resourceId]).toEqual([tip]);
+    expect(await chatEventHashes()).toEqual(chatEventsBefore);
+    const stable = new DatabaseSync(f.databasePath, { readOnly: true });
+    try {
+      expect(stable.prepare("SELECT * FROM composerHeaders WHERE composerId=?").get(COMPOSER)).toEqual(header);
+      expect(coreRowsHash(stable)).toBe(originalCoreRowsHash);
+      expect(stable.prepare("SELECT value, typeof(value) AS storage FROM cursorDiskKV WHERE key=?").get(leafKey))
+        .toMatchObject({ value: new Uint8Array(0), storage: "blob" });
+    } finally { stable.close(); }
+  }, 120_000);
+
+  it.each(["settled", "missing-payload", "incomplete-continuation", "unknown-block", "local-edit"] as const)("revalidates an entirely blocked durable chat queue through an explicit offline handoff without bypassing source or local protection (%s)", async mode => {
+    const f = await createFixture();
+    await createSupportedCursorInstallation(f);
+    const ids = Array.from({ length: 4 }, (_, index) => `99999999-0000-4000-8000-${String(index + 1).padStart(12, "0")}`);
+    const resourceIds = ids.map(id => `chat/${id}`);
+    const snapshots: PortableChatSnapshotV2[] = ids.map(id => ({
+      ...chatSnapshot(id),
+      header: { ...chatSnapshot(id).header, lastUpdatedAt: 3 },
+      composerData: { ...chatSnapshot(id).composerData, valueBase64: Buffer.from('{"revision":"peer"}').toString("base64") },
+    }));
+    const snapshotResource = (snapshot: PortableChatSnapshotV2, parents: string[] = []): ResourceSnapshot => {
+      const content = canonicalBytes(snapshot);
+      return { resourceId: `chat/${snapshot.composerId}`, kind: "chat", content, semanticHash: sha256(content), parents,
+        metadata: { composerId: snapshot.composerId, workspaceId: null, lastUpdatedAt: snapshot.header.lastUpdatedAt,
+          bubbleCount: snapshot.bubbles.length, chatSnapshotSchemaVersion: 2, chatCoreHash: portableChatCoreHash(snapshot),
+          agentKvBlobCount: snapshot.agentKv.blobs.length, agentKvReferencedCount: snapshot.agentKv.referencedIds.length,
+          agentKvMissingCount: snapshot.agentKv.missingIds.length } };
+    };
+    let baseVersion: string | undefined;
+    if (mode === "local-edit") {
+      const base = chatSnapshot(ids[0]);
+      const content = canonicalBytes(base);
+      const published = await f.repository.publish([snapshotResource(base)], []);
+      baseVersion = `${published.eventHash!}#0`;
+      new EventReconciler().reconcile(await f.repository.listEvents(), f.repository.state, null);
+      f.repository.state.projections[resourceIds[0]!] = { resourceId: resourceIds[0]!, kind: "chat",
+        versionId: baseVersion, semanticHash: sha256(content), sourceTimestamp: base.header.lastUpdatedAt,
+        sourceChatCoreHash: portableChatCoreHash(base), sourceBubbleCount: 0 };
+      const local = new DatabaseSync(f.databasePath);
+      try {
+        local.prepare("INSERT INTO composerHeaders VALUES (?,NULL,1,2,0,0,0,NULL,?)").run(ids[0]!, base.header.value);
+        local.prepare("INSERT INTO cursorDiskKV VALUES (?,?)").run(base.composerData.key, '{"revision":"final local edit"}');
+      } finally { local.close(); }
+    }
+    if (mode === "incomplete-continuation") {
+      const missingId = sha256(Buffer.from("still missing original continuation"));
+      const provided = Buffer.from("provided original continuation");
+      const providedId = sha256(provided);
+      snapshots[0]!.composerData.valueBase64 = Buffer.from("{}").toString("base64");
+      snapshots[0]!.bubbles = [providedId, missingId].map((id, index) => ({
+        key: `bubbleId:${ids[0]}:original-${index}`, valueType: "text",
+        valueBase64: Buffer.from(JSON.stringify({ conversationState:
+          `~${Buffer.concat([Buffer.from([10, 32]), Buffer.from(id, "hex")]).toString("base64")}`,
+        })).toString("base64"),
+      }));
+      snapshots[0]!.agentKv = { blobs: [{ key: `agentKv:blob:${providedId}`, valueType: "blob",
+        valueBase64: provided.toString("base64") }], referencedIds: [providedId, missingId].sort(), missingIds: [missingId] };
+      const source = snapshots[0]!;
+      const content = canonicalBytes({ schemaVersion: 1, composerId: source.composerId,
+        header: source.header, composerData: source.composerData, bubbles: source.bubbles });
+      const published = await f.repository.publish([{ resourceId: resourceIds[0]!, kind: "chat", content,
+        semanticHash: sha256(content), parents: [], metadata: { composerId: source.composerId, workspaceId: null,
+          lastUpdatedAt: source.header.lastUpdatedAt, bubbleCount: source.bubbles.length, chatSnapshotSchemaVersion: 1,
+          chatCoreHash: portableChatCoreHash(source) } }], []);
+      baseVersion = `${published.eventHash!}#0`;
+      new EventReconciler().reconcile(await f.repository.listEvents(), f.repository.state, null);
+      f.repository.state.projections[resourceIds[0]!] = { resourceId: resourceIds[0]!, kind: "chat",
+        versionId: baseVersion, semanticHash: sha256(content), sourceTimestamp: 3,
+        sourceChatCoreHash: portableChatCoreHash(source), sourceBubbleCount: source.bubbles.length };
+      const local = new DatabaseSync(f.databasePath);
+      try {
+        local.prepare("INSERT INTO composerHeaders VALUES (?,NULL,1,3,0,0,0,NULL,?)").run(ids[0]!, source.header.value);
+        local.prepare("INSERT INTO cursorDiskKV VALUES (?,?)").run(source.composerData.key,
+          Buffer.from(source.composerData.valueBase64, "base64").toString("utf8"));
+        for (const bubble of source.bubbles) {
+          local.prepare("INSERT INTO cursorDiskKV VALUES (?,?)").run(bubble.key,
+            Buffer.from(bubble.valueBase64, "base64").toString("utf8"));
+        }
+      } finally { local.close(); }
+    }
+    await f.repository.saveState();
+    const peer = await SyncRepository.openWithMasterKey(f.repository.root, join(f.request.storageRoot, "peer"),
+      f.repository.repository, Buffer.from(f.repository.masterKey), f.repository.maxPayloadBytes,
+      { extensionVersion: f.request.extensionVersion, cursorVersion: f.request.expectedCursorVersion,
+        vscodeVersion: f.request.expectedVscodeVersion });
+    try {
+      new EventReconciler().reconcile(await peer.listEvents(), peer.state, null);
+      await peer.publish(snapshots.map((snapshot, index) => snapshotResource(snapshot,
+        index === 0 && baseVersion !== undefined ? [baseVersion] : [])), []);
+    } finally { peer.masterKey.fill(0); }
+    await f.repository.refreshState();
+    new EventReconciler().reconcile(await f.repository.listEvents(), f.repository.state, null);
+    const tips = resourceIds.map(resourceId => structuredClone(f.repository.state.tips[resourceId]![0]!));
+    const unknownReason = `${APPLY_FAILURE_BLOCK_PREFIX}: SQLite quick_check failed`;
+    f.repository.state.pendingDatabaseChanges = tips.map((tip, index) => ({
+      resourceId: resourceIds[index]!, kind: "chat", eventHash: tip.eventHash, changeIndex: tip.changeIndex,
+      blockedReason: mode === "unknown-block" && index === 0 ? unknownReason :
+        `${APPLY_FAILURE_BLOCK_PREFIX}: ${finalChatScanFailureDetail(resourceIds[index]!)}${index % 2 === 0 ? "" : ` Run "${RESTART_TO_APPLY_TITLE}" to try it again.`}`,
+    }));
+    expect(f.repository.state.pendingDatabaseChanges).toHaveLength(4);
+    expect(f.repository.state.pendingDatabaseChanges.every(change => change.blockedReason !== undefined)).toBe(true);
+    f.request.changes = tips.map((tip, index) => ({ ...tip, resourceId: resourceIds[index]! }));
+    if (mode === "settled") {
+      const database = new DatabaseSync(f.databasePath);
+      try {
+        database.exec("BEGIN");
+        const insert = database.prepare("INSERT INTO composerHeaders VALUES (?,NULL,1,?,0,1,0,NULL,'{}')");
+        for (let index = 0; index < MAX_CHAT_HEADER_METADATA_ROWS_PER_PAGE * 32 + 1; index++) {
+          insert.run(`00000000-0000-4000-8000-${(100_000 + index).toString(16).padStart(12, "0")}`, 100_000 - index);
+        }
+        database.exec("COMMIT");
+      } finally { database.close(); }
+    } else if (mode === "missing-payload") {
+      const payload = tips[0]!.payload!;
+      await rm(join(f.repository.root, "devices", payload.deviceId, "blobs", "sha256", payload.objectId.slice(0, 2),
+        `${payload.objectId}${OBJECT_EXTENSION}`));
+    }
+    await f.repository.saveState();
+    const result = await runHelper(f);
+    expect(result.success, result.error ?? "").toBe(true);
+    expect(result.error).toBeNull();
+    await f.repository.refreshState();
+    const expectedApplied = mode === "settled" ? resourceIds : resourceIds.slice(1);
+    expect(result.applied).toEqual(expect.arrayContaining(expectedApplied));
+    expect(result.backupPath).not.toBeNull();
+    const database = new DatabaseSync(f.databasePath, { readOnly: true });
+    try {
+      for (const resourceId of expectedApplied) {
+        const index = resourceIds.indexOf(resourceId);
+        expect(database.prepare("SELECT value FROM cursorDiskKV WHERE key=?").get(snapshots[index]!.composerData.key)?.value)
+          .toBe('{"revision":"peer"}');
+        expect(f.repository.state.projections[resourceId]).toMatchObject({ versionId: tips[index]!.versionId,
+          semanticHash: tips[index]!.semanticHash, sourceChatCoreHash: portableChatCoreHash(snapshots[index]!) });
+      }
+      if (mode === "settled") {
+        expect(result.warnings).toEqual([]);
+        expect(f.repository.state.pendingDatabaseChanges).toEqual([]);
+        expect(f.repository.state.conflicts).toEqual([]);
+        expect(database.prepare("SELECT count(*) AS n FROM composerHeaders WHERE isSubagent=1").get()?.n)
+          .toBe(MAX_CHAT_HEADER_METADATA_ROWS_PER_PAGE * 32 + 1);
+      } else {
+        expect(result.applied).not.toContain(resourceIds[0]!);
+        expect(f.repository.state.pendingDatabaseChanges).toHaveLength(1);
+        expect(f.repository.state.pendingDatabaseChanges[0]).toMatchObject({ resourceId: resourceIds[0]!, kind: "chat" });
+        if (mode === "local-edit" || mode === "incomplete-continuation") {
+          expect(database.prepare("SELECT value FROM cursorDiskKV WHERE key=?").get(snapshots[0]!.composerData.key)?.value)
+            .toBe(mode === "local-edit" ? '{"revision":"final local edit"}' :
+              Buffer.from(snapshots[0]!.composerData.valueBase64, "base64").toString("utf8"));
+          if (mode === "incomplete-continuation") {
+            expect(f.repository.state.tips[resourceIds[0]!]).toEqual([tips[0]]);
+            expect(f.repository.state.pendingDatabaseChanges[0]).toMatchObject({ eventHash: tips[0]!.eventHash,
+              changeIndex: tips[0]!.changeIndex });
+            expect(database.prepare("SELECT key FROM cursorDiskKV WHERE key LIKE 'agentKv:blob:%'").all()).toEqual([]);
+            for (const bubble of snapshots[0]!.bubbles) {
+              expect(database.prepare("SELECT value FROM cursorDiskKV WHERE key=?").get(bubble.key)?.value)
+                .toBe(Buffer.from(bubble.valueBase64, "base64").toString("utf8"));
+            }
+          }
+        } else {
+          expect(database.prepare("SELECT composerId FROM composerHeaders WHERE composerId=?").get(ids[0]!)).toBeUndefined();
+          expect(database.prepare("SELECT key FROM cursorDiskKV WHERE key=?").get(snapshots[0]!.composerData.key)).toBeUndefined();
+          expect(f.repository.state.tips[resourceIds[0]!]).toEqual([tips[0]]);
+          expect(f.repository.state.pendingDatabaseChanges[0]).toMatchObject({ eventHash: tips[0]!.eventHash, changeIndex: tips[0]!.changeIndex });
+        }
+        if (mode === "unknown-block") expect(f.repository.state.pendingDatabaseChanges[0]!.blockedReason).toBe(unknownReason);
+        if (mode === "local-edit") {
+          expect((result.warnings ?? []).every(warning => warning.includes(resourceIds[0]!))).toBe(true);
+        } else {
+          expect(result.warnings).toEqual([]);
+        }
+        if (mode === "missing-payload") {
+          expect(result.skipped.some(reason => reason.includes(resourceIds[0]!) && reason.includes("payload"))).toBe(true);
+        }
+      }
+    } finally { database.close(); }
+    await withReadableBackup(result.backupPath!, async path => {
+      const beforeIds = readComposerIds(path);
+      expect(beforeIds.filter(id => ids.includes(id))).toEqual(
+        mode === "local-edit" || mode === "incomplete-continuation" ? [ids[0]] : []);
+      if (mode === "settled") expect(beforeIds).toHaveLength(MAX_CHAT_HEADER_METADATA_ROWS_PER_PAGE * 32 + 1);
+    });
+  }, 120_000);
+
   it.each(["incomplete", "complete"] as const)("preserves uninspected chat backups through global apply and archive maintenance until the authenticated continuation is complete (%s)", async mode => {
     const f = await createFixture();
     await createSupportedCursorInstallation(f);

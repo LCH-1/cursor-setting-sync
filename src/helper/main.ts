@@ -61,6 +61,7 @@ import {
   shouldPublishSnapshot,
 } from "../sync/versionPolicy";
 import { chatContinuationApplyBlockReason } from "../sync/chatContinuationPolicy";
+import { isTransientFinalChatScanBlock } from "../sync/chatVerificationPolicy";
 import { isOfflineApplyExcludedIncomingResource } from "../sync/incomingResourcePolicy";
 import { canonicalBytes, sha256 } from "../protocol/canonical";
 import { buffersFitJsonStructureBudget } from "../protocol/jsonStructure";
@@ -79,6 +80,7 @@ import { mergeOfflineChatConflicts } from "./chatConflictMerge";
 import { mergeOfflineWorkspaceConflicts } from "./workspaceConflictOffline";
 import { maintainCompressedBackups, resolveBackupSource } from "./compressedBackups";
 import { verifyLiveQueuedChats } from "./liveVerification";
+import { revalidateAppliedChunkedContinuations } from "./chatContinuationVerification";
 import { ChatTranscriptsAdapter } from "../chat/transcripts";
 import { StoreDbChatAdapter } from "../chat/storeDb";
 import {
@@ -561,6 +563,8 @@ async function executeRequest(
   const applied = collected.applied;
   const skipped = collected.skipped;
   const appliedVersionIds = new Set<string>();
+  const appliedChanges = new Map<string, HelperChange>();
+  const appliedLocalChatCoreHashes = new Map<string, string>();
   const globalSession: GlobalDatabaseApplySession = {
     verifiedBackupPath: null,
   };
@@ -584,6 +588,11 @@ async function executeRequest(
       if (appliedResources.has(change.resourceId) &&
         isEligible(change, reconcileResult.projections, repository.state.conflicts)) {
         appliedVersionIds.add(helperChangeVersionId(change));
+        appliedChanges.set(helperChangeVersionId(change), change);
+        const localCoreHash = page.localChatCoreHashes[change.resourceId];
+        if (isChatCoreHash(localCoreHash)) {
+          appliedLocalChatCoreHashes.set(helperChangeVersionId(change), localCoreHash);
+        }
       }
     }
     applied.push(...page.applied);
@@ -634,6 +643,12 @@ async function executeRequest(
           : "Offline apply completed one bounded sweep, but some changes made no progress; they stay queued for the next automatic shutdown apply or Sync & Apply.",
       );
     }
+  }
+  const recoveredWarnings = await revalidateAppliedChunkedContinuations(
+    request, repository, [...appliedChanges.values()], warnings, ensureDrainAccess, heartbeat, appliedLocalChatCoreHashes,
+  );
+  for (let index = warnings.length - 1; index >= 0; index -= 1) {
+    if (recoveredWarnings.has(warnings[index]!)) warnings.splice(index, 1);
   }
   await finishGitTransport(
     gitActive,
@@ -706,6 +721,7 @@ async function drainBoundedApplyPages(
 
 interface ApplyVerifiedPageOutcome {
   applied: string[];
+  localChatCoreHashes: Record<string, string | null>;
   skipped: string[];
   warnings: string[];
   madeProgress: boolean;
@@ -955,6 +971,7 @@ async function applyVerifiedPage(
   );
   return {
     applied,
+    localChatCoreHashes: globalLocalChatCoreHashes,
     skipped,
     warnings,
     madeProgress:
@@ -1452,10 +1469,12 @@ async function exportFinalChanges(
           ? localProjectionOverlay(repository.state.projections, adapter.kinds.includes("extension"))
           : scanKnown;
       for (const snapshot of result.snapshots) {
-        const provisional = provisionalLocalProjection(
-          snapshot,
-          scanKnown[snapshot.resourceId],
-        );
+        const acknowledged = repository.state.projections[snapshot.resourceId];
+        const provisional = snapshot.kind === "chat" && acknowledged?.kind === "chat" &&
+          typeof acknowledged.versionId === "string" && acknowledged.versionId.length > 0 &&
+          acknowledged.semanticHash === snapshot.semanticHash
+          ? acknowledged
+          : provisionalLocalProjection(snapshot, scanKnown[snapshot.resourceId]);
         if (progressAware && !unverifiableObservations.has(snapshot.resourceId)) {
           repository.state.projections[snapshot.resourceId] = provisional;
         } else {
@@ -1563,6 +1582,7 @@ async function exportFinalChanges(
         (conflict) => conflict.resourceId === projection.resourceId,
       )
     ) {
+      const acknowledgedChatProjection = repository.state.projections[projection.resourceId];
       repository.state.projections[projection.resourceId] = {
         resourceId: projection.resourceId,
         kind: projection.tip.kind,
@@ -1591,6 +1611,12 @@ async function exportFinalChanges(
               sourceHeaderFingerprint:
                 projection.tip.metadata.headerFingerprint,
             }
+          : {}),
+        ...(projection.tip.kind === "chat" &&
+          acknowledgedChatProjection?.versionId === projection.tip.versionId &&
+          acknowledgedChatProjection.semanticHash === projection.tip.semanticHash &&
+          acknowledgedChatProjection.requiresAgentKvRecapture === true
+          ? { requiresAgentKvRecapture: true }
           : {}),
       };
     }
@@ -1860,6 +1886,10 @@ function provisionalLocalProjection(
     semanticHash: retainedObservation ? previous.semanticHash : change.semanticHash,
     versionId: previous?.versionId ?? null,
     ...(retainedObservation ? { retainedLocalHash: change.semanticHash } : {}),
+    ...(change.kind === "chat" && previous?.kind === "chat" &&
+      previous.semanticHash === change.semanticHash && previous.requiresAgentKvRecapture === true
+      ? { requiresAgentKvRecapture: true }
+      : {}),
     ...(previous?.payloadObjectId === undefined
       ? {}
       : { payloadObjectId: previous.payloadObjectId }),
@@ -2418,17 +2448,6 @@ function refreshShutdownChatPending(
       pending.changeIndex = tip.changeIndex;
     }
   }
-}
-
-function isTransientFinalChatScanBlock(
-  pending: { kind: ResourceKind; resourceId: string; blockedReason?: string },
-): boolean {
-  if (pending.kind !== "chat") {
-    return false;
-  }
-  const reason = `${APPLY_FAILURE_BLOCK_PREFIX}: The final local verification for ${pending.resourceId} did not finish within the bounded scan. Retry after the current synchronization completes.`;
-  return pending.blockedReason === reason ||
-    pending.blockedReason === `${reason} Run "${RESTART_TO_APPLY_TITLE}" to try it again.`;
 }
 
 function boundedShutdownApplyPage(

@@ -303,6 +303,7 @@ import {
   chatContinuationApplyBlockReason,
   INCOMPLETE_CHAT_CONTINUATION_BLOCK_REASON,
 } from "./chatContinuationPolicy";
+import { finalChatScanFailureDetail, isTransientFinalChatScanBlock } from "./chatVerificationPolicy";
 export {
   chatContinuationApplyBlockReason,
   INCOMPLETE_CHAT_CONTINUATION_BLOCK_REASON,
@@ -1828,7 +1829,8 @@ export class SyncManager implements vscode.Disposable {
             // blocks must be durable before the process exits seconds later.
             await repository.saveState();
             phase(report, "Preparing the batch...");
-            return pendingHelperBatch(repository);
+            // Keep the live block durable; only the closed-Cursor verifier can authorize the write.
+            return pendingHelperBatch(repository, { includeTransientFinalScanBlocks: true });
           } finally {
             await lock.release();
           }
@@ -6680,7 +6682,7 @@ export class SyncManager implements vscode.Disposable {
       if (!verified.has(resourceId)) {
         block(
           resourceId,
-          `The final local verification for ${resourceId} did not finish within the bounded scan. Retry after the current synchronization completes.`,
+          finalChatScanFailureDetail(resourceId),
         );
       }
     }
@@ -11075,12 +11077,16 @@ interface PendingHelperBatch {
   deferredForBatchLimit: number;
 }
 
-export function pendingHelperBatch(repository: SyncRepository): PendingHelperBatch {
+export function pendingHelperBatch(
+  repository: SyncRepository,
+  options: { includeTransientFinalScanBlocks?: boolean } = {},
+): PendingHelperBatch {
   const changes: HelperChange[] = [];
   let totalBytes = 0;
   let deferredForBatchLimit = 0;
   for (const pending of repository.state.pendingDatabaseChanges) {
-      if (pending.blockedReason !== undefined) {
+      if (pending.blockedReason !== undefined &&
+        !(options.includeTransientFinalScanBlocks === true && isTransientFinalChatScanBlock(pending))) {
         continue;
       }
       const tip = findTip(
@@ -11089,7 +11095,8 @@ export function pendingHelperBatch(repository: SyncRepository): PendingHelperBat
         pending.eventHash,
         pending.changeIndex,
       );
-      if (tip === undefined) {
+      if (tip === undefined || tip.kind !== pending.kind ||
+        tip.versionId !== `${pending.eventHash}#${pending.changeIndex}`) {
         continue;
       }
       if (chatContinuationApplyBlockReason(tip) !== undefined) {
