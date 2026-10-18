@@ -1,6 +1,6 @@
 import { basename, join } from "node:path";
 import { createHash } from "node:crypto";
-import { readdir, stat } from "node:fs/promises";
+import { lstat, readdir, stat } from "node:fs/promises";
 import { TextDecoder } from "node:util";
 import { parseTree, type ParseError } from "jsonc-parser";
 import type { CursorPaths } from "../platform/paths";
@@ -385,7 +385,29 @@ export async function discoverWorkspacesDetailed(
         id,
         "workspace.json",
       );
-      const metadataInfo = await stat(metadataPath);
+      const metadataInfo = await stat(metadataPath).catch(async (error: unknown) => {
+        if (
+          (id === "empty-window" || id === "ext-dev") &&
+          state.entries.get(id) == null &&
+          error instanceof Error &&
+          "code" in error && error.code === "ENOENT"
+        ) {
+          const metadataEntry = await lstat(metadataPath).catch((entryError: unknown) => {
+            if (entryError instanceof Error && "code" in entryError && entryError.code === "ENOENT") return null;
+            throw entryError;
+          });
+          if (metadataEntry === null) {
+            state.entries.delete(id);
+            state.unreadableIds.delete(id);
+            state.structuralUnreadableIdentities.delete(id);
+            return null;
+          }
+        }
+        throw error;
+      });
+      if (metadataInfo === null) {
+        continue;
+      }
       if (metadataInfo.size > WORKSPACE_METADATA_MAX_BYTES) {
         throw new Error("workspace metadata exceeds its read limit");
       }

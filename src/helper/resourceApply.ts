@@ -60,6 +60,7 @@ import {
   isWorkspaceStateDatabasePath,
   validateWorkspaceStorageRelativePath,
   workspaceStorageResourceId,
+  WorkspaceDatabaseRecoveryRequiredError,
 } from "../resources/workspaceStorage";
 import {
   applyWorkspaceDatabaseSnapshot,
@@ -67,6 +68,7 @@ import {
   serializeWorkspaceDatabaseSnapshot,
 } from "./workspaceDatabaseMerge";
 import { filterPortableWorkspaceRows } from "../resources/workspaceStatePolicy";
+import { bootstrapApprovedRemoteWorkspaceDatabase } from "./remoteWorkspaceBootstrap";
 
 const execFileAsync = promisify(execFile);
 
@@ -200,7 +202,7 @@ export async function applyNonGlobalChanges(
           await assertSafeRelativePathOnDisk(
             request.paths.workspaceStorageRoot,
             targetRelativePath,
-            { finalType: "file" },
+            { finalType: "file", allowMissing: true },
           );
           await ensureExclusiveAccess();
           const appliedHash = await mergeWorkspaceStateDatabase(
@@ -213,6 +215,7 @@ export async function applyNonGlobalChanges(
             registerBackup,
             exemptBackupPaths,
             ensureExclusiveAccess,
+            localWorkspaces.find(workspace => workspace.id === mappedWorkspaceId)?.uri ?? null,
           );
           if (appliedHash !== change.semanticHash) {
             retainedLocal.push(change.resourceId);
@@ -356,7 +359,7 @@ export async function applyNonGlobalChanges(
         applied.push(change.resourceId);
       }
     } catch (error) {
-      if (error instanceof CursorReopenedError) {
+      if (error instanceof CursorReopenedError || error instanceof WorkspaceDatabaseRecoveryRequiredError) {
         throw error;
       }
       // Each database merge is transactional, so one corrupt or drifted
@@ -421,6 +424,7 @@ async function mergeWorkspaceStateDatabase(
   registerBackup: (backup: HelperBackup) => void,
   exemptBackupPaths: () => readonly string[] = () => [],
   beforeDestructiveWrite: () => Promise<void> = async () => {},
+  targetWorkspaceUri: string | null = null,
 ): Promise<string> {
   const workspaceWorkLimit = auxiliaryResourceLimit(
     request.syncOptions.maxPayloadBytes,
@@ -449,8 +453,9 @@ async function mergeWorkspaceStateDatabase(
     backupRoot,
     `workspace-${targetWorkspaceId}-${request.requestId}-${sha256(resourceId).slice(0, 12)}.vscdb`,
   );
+  const mergeAt = async (physicalTarget: string, beforeWrite: () => Promise<void>): Promise<string> => {
   const result = await applyWorkspaceDatabaseSnapshot({
-    targetPath: target,
+    targetPath: physicalTarget,
     backupPath,
     targetWorkspaceId,
     incoming,
@@ -462,7 +467,7 @@ async function mergeWorkspaceStateDatabase(
         });
         registerBackup({ backupPath, contract: "workspace", targetPath: target });
       },
-      beforeDestructiveWrite,
+      beforeDestructiveWrite: beforeWrite,
       postWriteSnapshotHash: (snapshot) => sha256(
         serializeWorkspaceDatabaseSnapshot(filterPortableWorkspaceRows(snapshot), {
           maxPlainBytes: workspaceWorkLimit,
@@ -474,6 +479,45 @@ async function mergeWorkspaceStateDatabase(
     throw new Error("Workspace database apply did not verify its written snapshot hash.");
   }
   return result.appliedSnapshotHash;
+  };
+  if (!await pathExists(target) && targetWorkspaceUri !== null) {
+    const requiresOptionalColumn = incoming.tables.some(table => table.name === "composerHeaders" &&
+      table.columns.includes("subagentTypeName") && table.rows.some(row => row.values[table.columns.indexOf("subagentTypeName")]?.type !== "null"));
+    const supportsSubagentTypeName = requiresOptionalColumn && await localSupportsSubagentTypeName(request);
+    const created = await bootstrapApprovedRemoteWorkspaceDatabase({
+      paths: request.paths,
+      targetWorkspaceId,
+      targetWorkspaceUri,
+      incoming,
+      limits: { maxPlainBytes: workspaceWorkLimit },
+      supportsSubagentTypeName,
+      ensureExclusiveAccess: async () => {
+        await beforeDestructiveWrite();
+        if (supportsSubagentTypeName && !await localSupportsSubagentTypeName(request)) {
+          throw new Error("The local Cursor composerHeaders schema changed before workspace database publication.");
+        }
+      },
+      applyStagedDatabase: mergeAt,
+    });
+    if (created !== null) return created;
+  }
+  return mergeAt(target, beforeDestructiveWrite);
+}
+
+async function localSupportsSubagentTypeName(request: HelperRequest): Promise<boolean> {
+  if (typeof request.paths.globalDatabase !== "string" || !await pathExists(request.paths.globalDatabase)) return false;
+  await assertSafeRelativePathOnDisk(request.paths.userDataRoot,
+    normalizeResourcePath(relative(request.paths.userDataRoot, request.paths.globalDatabase)), { finalType: "file" });
+  const database = openDatabase(request.paths.globalDatabase, { readOnly: true });
+  try {
+    database.exec("PRAGMA query_only=ON");
+    const columns: string[] = [];
+    for (const row of database.prepare("PRAGMA table_info(composerHeaders)").iterate()) {
+      if (columns.length >= 32 || typeof row.name !== "string") return false;
+      columns.push(row.name);
+    }
+    return columns.join(",") === "composerId,workspaceId,createdAt,lastUpdatedAt,isArchived,isSubagent,recency,checkpointAt,value,subagentTypeName";
+  } finally { database.close(); }
 }
 
 async function applyStoreSnapshot(

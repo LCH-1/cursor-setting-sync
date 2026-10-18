@@ -240,6 +240,8 @@ import {
   type WorkspaceIdentity,
   workspaceUriMatchesAny,
 } from "../chat/workspace";
+import { findSshWorkspaceMappingCandidates, getSshWorkspaceFolderIdentity } from "../chat/workspaceMappingCandidates";
+import { canRegisterRemoteWorkspaceIdentity, registerRemoteWorkspaceIdentity } from "../chat/remoteWorkspaceRegistration";
 import { HelperLauncher } from "../helper/launcher";
 import { isLiveVerificationCandidate, MAX_LIVE_VERIFICATION_CHANGES, selectEquivalentLiveVerificationTip } from "../helper/liveVerification";
 import type {
@@ -455,6 +457,7 @@ interface PendingWorkspaceMappingChoice {
 
 interface WorkspaceMappingSelection extends PendingWorkspaceMappingChoice {
   automatic: boolean;
+  registerTarget?: boolean;
   targetWorkspaceId: string;
   targetWorkspaceUri: string;
 }
@@ -502,6 +505,8 @@ export class SyncManager implements vscode.Disposable {
     repositoryId: string | null;
     repositoryPath: string | null;
   } | null = null;
+  private sshMappingReviewInFlight = false;
+  private readonly offeredSshMappingReviews = new Set<string>();
   private repositoryWatcher: RepositoryWatcher | null = null;
   private pollTimer: NodeJS.Timeout | null = null;
   private chatPollTimer: NodeJS.Timeout | null = null;
@@ -989,6 +994,45 @@ export class SyncManager implements vscode.Disposable {
     }
   }
 
+  private async maybeOfferSshWorkspaceMappingReview(): Promise<void> {
+    const repository = this.repository;
+    if (this.disposed || this.sshMappingReviewInFlight || !this.backgroundCoordinator.active ||
+        repository === null || !this.configuration.enabled) return;
+    const repositoryId = this.configuration.repositoryId;
+    const repositoryPath = this.configuration.repositoryPath;
+    const sources = new Map<string, string>();
+    for (const pending of repository.state.pendingDatabaseChanges) {
+      if (pending.blockedReason !== WORKSPACE_MAPPING_BLOCK_REASON) continue;
+      const tip = findTip(repository, pending.resourceId, pending.eventHash, pending.changeIndex);
+      const id = tip?.metadata?.workspaceId;
+      const uri = tip?.metadata?.workspaceUri;
+      if (typeof id === "string" && typeof uri === "string" && getSshWorkspaceFolderIdentity(uri) !== null) {
+        sources.set(id, uri);
+        if (sources.size >= 128) break;
+      }
+    }
+    if (sources.size === 0) return;
+    const fingerprint = sha256(Buffer.from(JSON.stringify([repositoryId, repositoryPath, [...sources].sort()])));
+    if (this.offeredSshMappingReviews.has(fingerprint)) return;
+    this.offeredSshMappingReviews.add(fingerprint);
+    if (this.offeredSshMappingReviews.size > 32) this.offeredSshMappingReviews.delete(this.offeredSshMappingReviews.values().next().value!);
+    this.sshMappingReviewInFlight = true;
+    try {
+      const choice = await vscode.window.showInformationMessage(
+        `${sources.size} shared SSH folder(s) need a connection on this PC. Review matching server names and paths, then connect or register the selected folders together.`,
+        "Review & Connect", "Later",
+      );
+      if (choice === "Review & Connect" && this.backgroundCoordinator.active &&
+          this.workspaceMappingCommandIsCurrent(repository, repositoryId, repositoryPath)) {
+        await this.mapPendingWorkspaces();
+      }
+    } catch (error) {
+      this.status.log(`Could not review shared SSH folders: ${error instanceof Error ? error.message : String(error)}`);
+    } finally {
+      this.sshMappingReviewInFlight = false;
+    }
+  }
+
   private async offerQueuedApply(occasion: "setup" | "launch"): Promise<void> {
     const repository = this.repository;
     if (repository === null || this.queuedApplyDeclined) {
@@ -1385,17 +1429,6 @@ export class SyncManager implements vscode.Disposable {
     }
 
     const manualPass = await this.expandWorkspaceMappingCandidates(initial);
-    if (manualPass.localWorkspaces.length === 0) {
-      const incomplete =
-        manualPass.unreadableLocalWorkspaces === 0
-          ? ""
-          : ` ${manualPass.unreadableLocalWorkspaces} local workspace identity file(s) could not be read.`;
-      void vscode.window.showWarningMessage(
-        `${manualPass.unresolved.length} incoming workspace(s) still need a mapping, but no readable local workspace candidate is available.${incomplete} Open the intended project in Cursor, then run Map Pending Workspaces again.`,
-      );
-      return;
-    }
-
     const automaticSelections =
       this.automaticWorkspaceMappingSelections(manualPass);
     const automaticSources = new Set(
@@ -1490,13 +1523,35 @@ export class SyncManager implements vscode.Disposable {
             );
             for (const selection of proposedSelections) {
               const source = freshBySource.get(selection.sourceWorkspaceId);
-              const target = freshTargetById.get(selection.targetWorkspaceId);
+              let target = freshTargetById.get(selection.targetWorkspaceId);
               if (
                 source === undefined ||
-                target === undefined ||
                 !workspaceUriMatchesAny(selection.sourceWorkspaceUri, [
                   source.sourceWorkspaceUri,
-                ]) ||
+                ]) || !this.workspaceMappingCommandIsCurrent(repository, expectedRepositoryId, expectedRepositoryPath)
+              ) {
+                stale += 1;
+                continue;
+              }
+              if (selection.registerTarget) {
+                if (selection.sourceWorkspaceUri !== source.sourceWorkspaceUri ||
+                    selection.targetWorkspaceId !== source.sourceWorkspaceId ||
+                    selection.targetWorkspaceUri !== source.sourceWorkspaceUri) {
+                  stale += 1;
+                  continue;
+                }
+                try {
+                  const registered = await registerRemoteWorkspaceIdentity(this.paths, source);
+                  target = { ...registered, basename: basename(registered.uri) };
+                } catch (error) {
+                  this.status.log(`Could not register an approved SSH workspace: ${error instanceof Error ? error.message : String(error)}`);
+                  stale += 1;
+                  continue;
+                }
+              }
+              if (
+                target === undefined ||
+                !this.workspaceMappingCommandIsCurrent(repository, expectedRepositoryId, expectedRepositoryPath) ||
                 !workspaceUriMatchesAny(selection.targetWorkspaceUri, [
                   target.uri,
                 ]) ||
@@ -1510,10 +1565,12 @@ export class SyncManager implements vscode.Disposable {
                 stale += 1;
                 continue;
               }
-              await this.configuration.setWorkspaceMapping(
-                selection.sourceWorkspaceId,
-                selection.targetWorkspaceId,
-              );
+              if (selection.sourceWorkspaceId !== selection.targetWorkspaceId) {
+                await this.configuration.setWorkspaceMapping(
+                  selection.sourceWorkspaceId,
+                  selection.targetWorkspaceId,
+                );
+              }
               mappingStateChanged =
                 this.updateWorkspaceMappingBlocks(
                   repository,
@@ -1660,6 +1717,66 @@ export class SyncManager implements vscode.Disposable {
   }
 
   private async collectWorkspaceMappingSelections(
+    pass: WorkspaceMappingPassResult,
+  ): Promise<CollectedWorkspaceMappings> {
+    const items: Array<vscode.QuickPickItem & { selection: WorkspaceMappingSelection }> = [];
+    const reviewedSources = new Set<string>();
+    for (const source of pass.unresolved) {
+      if (getSshWorkspaceFolderIdentity(source.sourceWorkspaceUri) === null) continue;
+      const result = findSshWorkspaceMappingCandidates(source, pass.localWorkspaces, { maxCandidates: 128 });
+      if (result.candidates.length === 0 && !canRegisterRemoteWorkspaceIdentity(source)) continue;
+      reviewedSources.add(source.sourceWorkspaceId);
+      for (const candidate of result.candidates) {
+        if (items.length >= 128) break;
+        items.push({
+          label: candidate.remotePath,
+          description: `${candidate.sourceAuthority} → ${candidate.targetAuthority}`,
+          detail: `${candidate.sourceWorkspaceUri} → ${candidate.targetWorkspaceUri} (${candidate.targetWorkspaceId})`,
+          picked: result.candidates.length === 1 && !result.truncated && candidate.reason === "same-uri",
+          selection: { ...source, automatic: false, targetWorkspaceId: candidate.targetWorkspaceId, targetWorkspaceUri: candidate.targetWorkspaceUri },
+        });
+      }
+      if (!result.candidates.some(candidate => candidate.reason === "same-uri") &&
+          canRegisterRemoteWorkspaceIdentity(source) && items.length < 128) {
+        items.push({
+          label: `$(new-folder) ${getSshWorkspaceFolderIdentity(source.sourceWorkspaceUri)?.path}`,
+          description: "Register this shared SSH folder on this PC",
+          detail: source.sourceWorkspaceUri,
+          picked: result.candidates.length === 0,
+          selection: { ...source, automatic: false, registerTarget: true, targetWorkspaceId: source.sourceWorkspaceId, targetWorkspaceUri: source.sourceWorkspaceUri },
+        });
+      }
+    }
+    const selections: WorkspaceMappingSelection[] = [];
+    if (items.length > 0) {
+      const selected = await vscode.window.showQuickPick(items, {
+        title: "Connect shared SSH workspaces together",
+        placeHolder: "Approve selected folders together (up to 128 choices). Check servers and full paths; choose one target or original-folder registration per incoming folder. Unselected folders stay deferred.",
+        canPickMany: true,
+        ignoreFocusOut: true,
+      });
+      if (selected === undefined) return { selections: [], skipped: pass.unresolved.length };
+      const allowed = new Set(items);
+      const counts = new Map<string, number>();
+      for (const item of new Set(selected)) {
+        if (allowed.has(item)) counts.set(item.selection.sourceWorkspaceId, (counts.get(item.selection.sourceWorkspaceId) ?? 0) + 1);
+      }
+      for (const item of new Set(selected)) {
+        if (allowed.has(item) && counts.get(item.selection.sourceWorkspaceId) === 1) selections.push(item.selection);
+      }
+      if ([...counts.values()].some(count => count > 1)) {
+        void vscode.window.showWarningMessage("Folders with multiple selected targets were left deferred. Run Map Pending Workspaces to select one target for each folder.");
+      }
+    }
+    const remaining = pass.unresolved.filter(source => !reviewedSources.has(source.sourceWorkspaceId));
+    const manual = remaining.length === 0 || pass.localWorkspaces.length === 0
+      ? { selections: [], skipped: remaining.length }
+      : await this.collectOtherWorkspaceMappingSelections({ ...pass, unresolved: remaining });
+    selections.push(...manual.selections);
+    return { selections, skipped: pass.unresolved.length - selections.length };
+  }
+
+  private async collectOtherWorkspaceMappingSelections(
     pass: WorkspaceMappingPassResult,
   ): Promise<CollectedWorkspaceMappings> {
     const selections: WorkspaceMappingSelection[] = [];
@@ -5981,6 +6098,7 @@ export class SyncManager implements vscode.Disposable {
       // not await it from the cycle that must return before that request can
       // start, or accepting the launch prompt self-deadlocks the queue.
       void this.maybeOfferQueuedApplyAtLaunch();
+      void this.maybeOfferSshWorkspaceMappingReview();
     }
   }
 

@@ -22,38 +22,72 @@ export class StatusController implements vscode.Disposable {
     vscode.StatusBarAlignment.Left,
     90,
   );
+  private disposed = false;
+  private outputClosed = false;
+  private itemClosed = false;
 
   constructor() {
     this.item.name = "Cursor Setting Sync";
     this.setStatus("unconfigured");
-    this.item.show();
+    this.updateItem(() => this.item.show());
   }
 
   setStatus(status: SyncStatus, detail?: string): void {
-    const presentation = statusPresentation(status);
-    this.item.text = presentation.text;
-    this.item.tooltip = detail ?? presentation.tooltip;
-    this.item.command = presentation.command;
-    this.item.backgroundColor =
-      status === "error"
-        ? new vscode.ThemeColor("statusBarItem.errorBackground")
-        : status === "conflict" || status === "partial" || status === "deferred"
-          ? new vscode.ThemeColor("statusBarItem.warningBackground")
-          : undefined;
+    this.updateItem(() => {
+      const presentation = statusPresentation(status);
+      this.item.text = presentation.text;
+      this.item.tooltip = detail ?? presentation.tooltip;
+      this.item.command = presentation.command;
+      this.item.backgroundColor =
+        status === "error"
+          ? new vscode.ThemeColor("statusBarItem.errorBackground")
+          : status === "conflict" || status === "partial" || status === "deferred"
+            ? new vscode.ThemeColor("statusBarItem.warningBackground")
+            : undefined;
+    });
   }
 
   log(message: string): void {
-    this.output.appendLine(`[${new Date().toISOString()}] ${message}`);
+    this.updateOutput(() => this.output.appendLine(`[${new Date().toISOString()}] ${message}`));
   }
 
   show(): void {
-    this.output.show(true);
+    this.updateOutput(() => this.output.show(true));
   }
 
   dispose(): void {
-    this.item.dispose();
-    this.output.dispose();
+    if (this.disposed) return;
+    this.disposed = true;
+    const failures: unknown[] = [];
+    for (const resource of [this.item, this.output]) {
+      try { resource.dispose(); }
+      catch (error) { if (!isClosedHostChannel(error)) failures.push(error); }
+    }
+    if (failures.length === 1) throw failures[0];
+    if (failures.length > 1) throw new AggregateError(failures, "Status resources could not be disposed.");
   }
+
+  private updateOutput(update: () => void): void {
+    if (this.disposed || this.outputClosed) return;
+    try { update(); }
+    catch (error) {
+      if (!isClosedHostChannel(error)) throw error;
+      this.outputClosed = true;
+    }
+  }
+
+  private updateItem(update: () => void): void {
+    if (this.disposed || this.itemClosed) return;
+    try { update(); }
+    catch (error) {
+      if (!isClosedHostChannel(error)) throw error;
+      this.itemClosed = true;
+    }
+  }
+}
+
+function isClosedHostChannel(error: unknown): boolean {
+  return error instanceof Error && error.message === "Channel has been closed";
 }
 
 function statusPresentation(status: SyncStatus): {

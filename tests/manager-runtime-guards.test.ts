@@ -1,6 +1,7 @@
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createHash } from "node:crypto";
 import * as sqlite from "node:sqlite";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type * as GitModule from "../src/platform/git";
@@ -15,6 +16,7 @@ const gitRuntime = vi.hoisted(() => ({
 
 const vscodeRuntime = vi.hoisted(() => ({
   showQuickPick: vi.fn(),
+  showInformationMessage: vi.fn(),
 }));
 
 vi.mock("vscode", () => ({
@@ -30,7 +32,7 @@ vi.mock("vscode", () => ({
       task: (progress: { report(value: unknown): void }) => Promise<unknown>,
     ) => task({ report: () => undefined }),
     showWarningMessage: async () => undefined,
-    showInformationMessage: async () => undefined,
+    showInformationMessage: vscodeRuntime.showInformationMessage,
     showQuickPick: vscodeRuntime.showQuickPick,
     showTextDocument: async () => undefined,
   },
@@ -103,6 +105,7 @@ const temporaryRoots: string[] = [];
 beforeEach(() => {
   vscodeRuntime.showQuickPick.mockReset();
   vscodeRuntime.showQuickPick.mockResolvedValue(undefined);
+  vscodeRuntime.showInformationMessage.mockReset().mockResolvedValue(undefined);
   gitRuntime.isGitRepository.mockReset().mockResolvedValue(true);
   gitRuntime.pullLatest.mockReset().mockResolvedValue({ status: "up-to-date" });
   gitRuntime.commitAndPush.mockReset().mockResolvedValue({
@@ -3172,8 +3175,187 @@ async function createWorkspaceMappingHarness(
   };
 }
 
+describe("shared SSH workspace batch approval", () => {
+  type ReviewItem = { detail: string; picked: boolean };
+  const uri = "vscode-remote://ssh-remote+source/home/shared/backend";
+  const id = createHash("md5").update(uri).digest("hex");
+
+  it("registers unopened SSH folders together after one approval without a live DB write", async () => {
+    const fixture = await createManualWorkspaceMappingFixture({ sourceWorkspaceId: id, sourceWorkspaceUri: uri });
+    const otherUri = "vscode-remote://ssh-remote+source/home/shared/immich";
+    const otherId = createHash("md5").update(otherUri).digest("hex");
+    const other = workspaceStorageTip(otherId, otherUri, "f", T0 + 1, WORKSPACE_MAPPING_BLOCK_REASON);
+    fixture.repository.state.pendingDatabaseChanges.push(other.pending);
+    fixture.repository.state.tips[other.pending.resourceId] = [other.tip];
+    await rm(join(fixture.workspaceStorageRoot, fixture.targetWorkspaceId), { recursive: true });
+    vscodeRuntime.showQuickPick.mockImplementation(async (items: ReviewItem[], options: { canPickMany?: boolean }) => {
+      expect(options.canPickMany).toBe(true);
+      expect(fixture.firstLock.release).toHaveBeenCalledOnce();
+      expect(fixture.secondLock.release).not.toHaveBeenCalled();
+      expect(items).toHaveLength(2);
+      return items;
+    });
+    await fixture.manager.mapPendingWorkspaces();
+    expect(vscodeRuntime.showQuickPick).toHaveBeenCalledOnce();
+    for (const [workspaceId, workspaceUri] of [[id, uri], [otherId, otherUri]]) {
+      expect(JSON.parse(await readFile(join(fixture.workspaceStorageRoot, workspaceId!, "workspace.json"), "utf8"))).toMatchObject({ folder: workspaceUri });
+      await expect(readFile(join(fixture.workspaceStorageRoot, workspaceId!, "state.vscdb"))).rejects.toMatchObject({ code: "ENOENT" });
+    }
+    expect(fixture.repository.state.pendingDatabaseChanges.every(pending => pending.blockedReason === undefined)).toBe(true);
+    expect(fixture.setWorkspaceMapping).not.toHaveBeenCalled();
+    expect(fixture.refreshAdapters).toHaveBeenCalled();
+    expect(fixture.startFinalizer).toHaveBeenCalled();
+    fixture.manager.dispose();
+  });
+
+  it("connects different SSH aliases with the same full path in one review", async () => {
+    const fixture = await createManualWorkspaceMappingFixture({ sourceWorkspaceId: id, sourceWorkspaceUri: uri });
+    const targetUri = "vscode-remote://ssh-remote+local-alias/home/shared/backend";
+    await writeWorkspaceIdentity(fixture.workspaceStorageRoot, fixture.targetWorkspaceId, targetUri);
+    vscodeRuntime.showQuickPick.mockImplementation(async (items: ReviewItem[], options: { canPickMany?: boolean }) => {
+      expect(options.canPickMany).toBe(true);
+      expect(items[0]?.detail).toContain(uri);
+      expect(items[0]?.detail).toContain(targetUri);
+      expect(items[0]?.picked).toBe(false);
+      expect(items).toHaveLength(2);
+      return items.slice(0, 1);
+    });
+    await fixture.manager.mapPendingWorkspaces();
+    expect(vscodeRuntime.showQuickPick).toHaveBeenCalledOnce();
+    expect(fixture.setWorkspaceMapping).toHaveBeenCalledWith(id, fixture.targetWorkspaceId);
+    expect(fixture.repository.state.pendingDatabaseChanges[0]?.blockedReason).toBeUndefined();
+    fixture.manager.dispose();
+  });
+
+  it.each([undefined, []])("leaves all data and mappings untouched when approval is cancelled or empty (%s)", async selected => {
+    const fixture = await createManualWorkspaceMappingFixture({ sourceWorkspaceId: id, sourceWorkspaceUri: uri });
+    vscodeRuntime.showQuickPick.mockResolvedValue(selected);
+    await fixture.manager.mapPendingWorkspaces();
+    await expect(readFile(join(fixture.workspaceStorageRoot, id, "workspace.json"))).rejects.toMatchObject({ code: "ENOENT" });
+    expect(fixture.setWorkspaceMapping).not.toHaveBeenCalled();
+    expect(fixture.repository.state.pendingDatabaseChanges[0]?.blockedReason).toBe(WORKSPACE_MAPPING_BLOCK_REASON);
+    expect(fixture.takeCommandLock).toHaveBeenCalledOnce();
+    fixture.manager.dispose();
+  });
+
+  it("does not arbitrarily merge several local contexts for the same remote path", async () => {
+    const fixture = await createManualWorkspaceMappingFixture({ sourceWorkspaceId: id, sourceWorkspaceUri: uri });
+    await writeWorkspaceIdentity(fixture.workspaceStorageRoot, "alias-one", "vscode-remote://ssh-remote+one/home/shared/backend");
+    await writeWorkspaceIdentity(fixture.workspaceStorageRoot, "alias-two", "vscode-remote://ssh-remote+two/home/shared/backend");
+    vscodeRuntime.showQuickPick.mockImplementation(async (items: ReviewItem[]) => {
+      expect(items).toHaveLength(3);
+      expect(items.every((item: { picked: boolean }) => !item.picked)).toBe(true);
+      return items;
+    });
+    await fixture.manager.mapPendingWorkspaces();
+    expect(fixture.setWorkspaceMapping).not.toHaveBeenCalled();
+    expect(fixture.repository.state.pendingDatabaseChanges[0]?.blockedReason).toBe(WORKSPACE_MAPPING_BLOCK_REASON);
+    fixture.manager.dispose();
+  });
+
+  it("rechecks the incoming raw URI after approval before registering a folder", async () => {
+    const fixture = await createManualWorkspaceMappingFixture({ sourceWorkspaceId: id, sourceWorkspaceUri: uri });
+    vscodeRuntime.showQuickPick.mockImplementation(async (items: ReviewItem[]) => {
+      fixture.entry.tip.metadata = { ...fixture.entry.tip.metadata, workspaceUri: `${uri}-changed` };
+      return items;
+    });
+    await fixture.manager.mapPendingWorkspaces();
+    await expect(readFile(join(fixture.workspaceStorageRoot, id, "workspace.json"))).rejects.toMatchObject({ code: "ENOENT" });
+    expect(fixture.setWorkspaceMapping).not.toHaveBeenCalled();
+    expect(fixture.repository.state.pendingDatabaseChanges[0]?.blockedReason).toBe(WORKSPACE_MAPPING_BLOCK_REASON);
+    fixture.manager.dispose();
+  });
+
+  it("can register the original server instead of connecting an unrelated server at the same path", async () => {
+    const fixture = await createManualWorkspaceMappingFixture({ sourceWorkspaceId: id, sourceWorkspaceUri: uri });
+    await writeWorkspaceIdentity(fixture.workspaceStorageRoot, fixture.targetWorkspaceId, "vscode-remote://ssh-remote+unrelated/home/shared/backend");
+    vscodeRuntime.showQuickPick.mockImplementation(async (items: ReviewItem[]) => items.slice(-1));
+    await fixture.manager.mapPendingWorkspaces();
+    expect(JSON.parse(await readFile(join(fixture.workspaceStorageRoot, id, "workspace.json"), "utf8"))).toMatchObject({ folder: uri });
+    expect(fixture.setWorkspaceMapping).not.toHaveBeenCalled();
+    expect(fixture.repository.state.pendingDatabaseChanges[0]?.blockedReason).toBeUndefined();
+    fixture.manager.dispose();
+  });
+
+  it("aborts registration when the repository is disconnected during approval", async () => {
+    const fixture = await createManualWorkspaceMappingFixture({ sourceWorkspaceId: id, sourceWorkspaceUri: uri });
+    vscodeRuntime.showQuickPick.mockImplementation(async (items: ReviewItem[]) => {
+      fixture.internals.repository = null;
+      return items;
+    });
+    await fixture.manager.mapPendingWorkspaces();
+    await expect(readFile(join(fixture.workspaceStorageRoot, id, "workspace.json"))).rejects.toMatchObject({ code: "ENOENT" });
+    expect(fixture.takeCommandLock).toHaveBeenCalledOnce();
+    expect(fixture.repository.state.pendingDatabaseChanges[0]?.blockedReason).toBe(WORKSPACE_MAPPING_BLOCK_REASON);
+    fixture.manager.dispose();
+  });
+
+  it("revalidates the selected local SSH identity after approval", async () => {
+    const fixture = await createManualWorkspaceMappingFixture({ sourceWorkspaceId: id, sourceWorkspaceUri: uri });
+    await writeWorkspaceIdentity(fixture.workspaceStorageRoot, fixture.targetWorkspaceId, "vscode-remote://ssh-remote+local/home/shared/backend");
+    vscodeRuntime.showQuickPick.mockImplementation(async (items: ReviewItem[]) => {
+      await writeWorkspaceIdentity(fixture.workspaceStorageRoot, fixture.targetWorkspaceId, "vscode-remote://ssh-remote+local/home/changed/backend");
+      return items.slice(0, 1);
+    });
+    await fixture.manager.mapPendingWorkspaces();
+    expect(fixture.setWorkspaceMapping).not.toHaveBeenCalled();
+    expect(fixture.repository.state.pendingDatabaseChanges[0]?.blockedReason).toBe(WORKSPACE_MAPPING_BLOCK_REASON);
+    fixture.manager.dispose();
+  });
+
+  it("preserves a folder created without metadata while the approval screen was open", async () => {
+    const fixture = await createManualWorkspaceMappingFixture({ sourceWorkspaceId: id, sourceWorkspaceUri: uri });
+    const protectedPath = join(fixture.workspaceStorageRoot, id, "state.vscdb");
+    vscodeRuntime.showQuickPick.mockImplementation(async (items: ReviewItem[]) => {
+      await mkdir(join(fixture.workspaceStorageRoot, id));
+      await writeFile(protectedPath, "protected existing data");
+      return items;
+    });
+    await fixture.manager.mapPendingWorkspaces();
+    expect(await readFile(protectedPath, "utf8")).toBe("protected existing data");
+    await expect(readFile(join(fixture.workspaceStorageRoot, id, "workspace.json"))).rejects.toMatchObject({ code: "ENOENT" });
+    expect(fixture.repository.state.pendingDatabaseChanges[0]?.blockedReason).toBe(WORKSPACE_MAPPING_BLOCK_REASON);
+    fixture.manager.dispose();
+  });
+
+  it("offers shared-folder review once per session and never applies on Later", async () => {
+    const fixture = await createManualWorkspaceMappingFixture({ sourceWorkspaceId: id, sourceWorkspaceUri: uri });
+    const internals = fixture.manager as unknown as {
+      backgroundCoordinator: { active: boolean };
+      configuration: { enabled: boolean };
+      maybeOfferSshWorkspaceMappingReview(): Promise<void>;
+    };
+    Object.defineProperty(internals.backgroundCoordinator, "active", { value: true });
+    internals.configuration.enabled = true;
+    vscodeRuntime.showInformationMessage.mockResolvedValue("Later");
+    await internals.maybeOfferSshWorkspaceMappingReview();
+    await internals.maybeOfferSshWorkspaceMappingReview();
+    expect(vscodeRuntime.showInformationMessage).toHaveBeenCalledOnce();
+    expect(fixture.takeCommandLock).not.toHaveBeenCalled();
+    expect(vscodeRuntime.showQuickPick).not.toHaveBeenCalled();
+    fixture.manager.dispose();
+  });
+
+  it("starts one batch command after accepting the automatic review offer", async () => {
+    const fixture = await createManualWorkspaceMappingFixture({ sourceWorkspaceId: id, sourceWorkspaceUri: uri });
+    const internals = fixture.manager as unknown as {
+      backgroundCoordinator: { active: boolean };
+      configuration: { enabled: boolean };
+      maybeOfferSshWorkspaceMappingReview(): Promise<void>;
+    };
+    Object.defineProperty(internals.backgroundCoordinator, "active", { value: true });
+    internals.configuration.enabled = true;
+    vscodeRuntime.showInformationMessage.mockResolvedValue("Review & Connect");
+    vscodeRuntime.showQuickPick.mockImplementation(async (items: ReviewItem[]) => items);
+    await internals.maybeOfferSshWorkspaceMappingReview();
+    expect(vscodeRuntime.showQuickPick).toHaveBeenCalledOnce();
+    expect(fixture.repository.state.pendingDatabaseChanges[0]?.blockedReason).toBeUndefined();
+    fixture.manager.dispose();
+  });
+});
+
 async function createManualWorkspaceMappingFixture(
-  options: { sourceWorkspaceUri?: string } = {},
+  options: { sourceWorkspaceUri?: string; sourceWorkspaceId?: string } = {},
 ) {
   const temporaryRoot = await mkdtemp(
     join(tmpdir(), "cursor-manager-manual-workspace-mapping-"),
@@ -3181,7 +3363,7 @@ async function createManualWorkspaceMappingFixture(
   temporaryRoots.push(temporaryRoot);
   const workspaceStorageRoot = join(temporaryRoot, "workspaceStorage");
   await mkdir(workspaceStorageRoot, { recursive: true });
-  const sourceWorkspaceId = "manual-source";
+  const sourceWorkspaceId = options.sourceWorkspaceId ?? "manual-source";
   const targetWorkspaceId = "manual-target";
   const targetWorkspaceUri = "file:///C:/projects/manual-target";
   await writeWorkspaceIdentity(
