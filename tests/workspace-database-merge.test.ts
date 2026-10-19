@@ -859,6 +859,182 @@ describeWithBackup("workspace database query apply", () => {
     expect(readValue(fixture.backupPath, "referenced")?.value).toBe("before");
   });
 
+  it.each([
+    { action: "CASCADE", child: "unknownChild" },
+    { action: "SET NULL", child: "unknownChild" },
+    { action: "CASCADE", child: "sqlitexRetained" },
+  ])("preserves $child local rows affected by an ON DELETE $action foreign key", async ({ action, child }) => {
+    const fixture = await applyFixture();
+    insertText(fixture.database, "referenced", "before");
+    fixture.database.exec(
+      `CREATE TABLE ${child} (id TEXT PRIMARY KEY, parentKey TEXT REFERENCES ItemTable(key) ON DELETE ${action}, value BLOB)`,
+    );
+    fixture.database.prepare(`INSERT INTO ${child} VALUES (?, ?, ?)`)
+      .run("child", "referenced", Buffer.from([1, 2, 3]));
+    fixture.database.close();
+
+    await expect(applyWorkspaceDatabaseSnapshot({
+      targetPath: fixture.targetPath,
+      backupPath: fixture.backupPath,
+      targetWorkspaceId: "workspace-b",
+      base: makeSnapshot("workspace-a", { ItemTable: { referenced: text("before") } }),
+      incoming: makeSnapshot("workspace-a", {}),
+    })).rejects.toThrow("retained rows through a foreign key action");
+
+    expect(readValue(fixture.targetPath, "referenced")?.value).toBe("before");
+    const database = new sqlite.DatabaseSync(fixture.targetPath, { readOnly: true });
+    try {
+      expect(database.prepare(`SELECT id, parentKey, typeof(value) AS type, hex(value) AS bytes FROM ${child}`).all()).toEqual([
+        { id: "child", parentKey: "referenced", type: "blob", bytes: "010203" },
+      ]);
+    } finally { database.close(); }
+    await expect(stat(fixture.backupPath)).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  it.each(["CASCADE", "SET NULL"])("preserves retained local rows affected by an ON UPDATE %s foreign key", async action => {
+    const fixture = await applyFixture();
+    insertText(fixture.database, "referenced", "before");
+    fixture.database.exec("CREATE UNIQUE INDEX itemValue ON ItemTable(value)");
+    fixture.database.exec(
+      `CREATE TABLE unknownChild (id TEXT PRIMARY KEY, parentValue TEXT REFERENCES ItemTable(value) ON UPDATE ${action})`,
+    );
+    fixture.database.prepare("INSERT INTO unknownChild VALUES (?, ?)").run("child", "before");
+    fixture.database.close();
+
+    await expect(applyWorkspaceDatabaseSnapshot({
+      targetPath: fixture.targetPath, backupPath: fixture.backupPath, targetWorkspaceId: "workspace-b",
+      incoming: makeSnapshot("workspace-a", { ItemTable: { referenced: text("after") } }),
+    })).rejects.toThrow("retained rows through a foreign key action");
+
+    expect(readValue(fixture.targetPath, "referenced")?.value).toBe("before");
+    const database = new sqlite.DatabaseSync(fixture.targetPath, { readOnly: true });
+    try { expect(database.prepare("SELECT id, parentValue FROM unknownChild").all()).toEqual([{ id: "child", parentValue: "before" }]); }
+    finally { database.close(); }
+    await expect(stat(fixture.backupPath)).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  it("allows ordinary value updates when the foreign key references an unchanged key", async () => {
+    const fixture = await applyFixture();
+    insertText(fixture.database, "referenced", "before");
+    fixture.database.exec("CREATE TABLE unknownChild (id TEXT PRIMARY KEY, parentKey TEXT REFERENCES ItemTable(key) ON DELETE CASCADE ON UPDATE CASCADE)");
+    fixture.database.prepare("INSERT INTO unknownChild VALUES (?, ?)").run("child", "referenced");
+    fixture.database.close();
+
+    await applyWorkspaceDatabaseSnapshot({
+      targetPath: fixture.targetPath, backupPath: fixture.backupPath, targetWorkspaceId: "workspace-b",
+      incoming: makeSnapshot("workspace-a", { ItemTable: { referenced: text("after") } }),
+    });
+
+    expect(readValue(fixture.targetPath, "referenced")?.value).toBe("after");
+    const database = new sqlite.DatabaseSync(fixture.targetPath, { readOnly: true });
+    try { expect(database.prepare("SELECT id, parentKey FROM unknownChild").all()).toEqual([{ id: "child", parentKey: "referenced" }]); }
+    finally { database.close(); }
+  });
+
+  it("preserves local references when an updating foreign key omits the parent primary-key column", async () => {
+    const fixture = await applyFixture();
+    fixture.database.exec("DROP TABLE ItemTable; CREATE TABLE ItemTable(key TEXT UNIQUE, value BLOB PRIMARY KEY)");
+    insertText(fixture.database, "referenced", "before");
+    fixture.database.exec("CREATE TABLE unknownChild (id TEXT PRIMARY KEY, parentValue TEXT REFERENCES ItemTable ON UPDATE CASCADE)");
+    fixture.database.prepare("INSERT INTO unknownChild VALUES (?, ?)").run("child", "before");
+    fixture.database.close();
+
+    await expect(applyWorkspaceDatabaseSnapshot({
+      targetPath: fixture.targetPath, backupPath: fixture.backupPath, targetWorkspaceId: "workspace-b",
+      incoming: makeSnapshot("workspace-a", { ItemTable: { referenced: text("after") } }),
+    })).rejects.toThrow("retained rows through a foreign key action");
+
+    expect(readValue(fixture.targetPath, "referenced")?.value).toBe("before");
+    const database = new sqlite.DatabaseSync(fixture.targetPath, { readOnly: true });
+    try { expect(database.prepare("SELECT id, parentValue FROM unknownChild").all()).toEqual([{ id: "child", parentValue: "before" }]); }
+    finally { database.close(); }
+    await expect(stat(fixture.backupPath)).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  it("allows header edits that retain the referenced workspace ID", async () => {
+    const fixture = await applyFixture({ composerHeaders: true });
+    insertHeader(fixture.database, "referenced", "before");
+    fixture.database.prepare("UPDATE composerHeaders SET workspaceId=?").run("workspace-b");
+    fixture.database.exec("CREATE UNIQUE INDEX headerWorkspace ON composerHeaders(workspaceId)");
+    fixture.database.exec("CREATE TABLE unknownChild (id TEXT PRIMARY KEY, workspace TEXT REFERENCES composerHeaders(workspaceId) ON UPDATE CASCADE)");
+    fixture.database.prepare("INSERT INTO unknownChild VALUES (?, ?)").run("child", "workspace-b");
+    fixture.database.close();
+    const incoming = captureWorkspaceDatabaseSnapshot(fixture.targetPath, {
+      workspaceId: "workspace-a", databaseWorkspaceId: "workspace-b", includeComposerHeaders: true,
+    }).snapshot;
+    const headers = incoming.tables.find(table => table.name === "composerHeaders")!;
+    headers.rows[0]!.values[headers.columns.indexOf("value")] = text("after");
+
+    await applyWorkspaceDatabaseSnapshot({ targetPath: fixture.targetPath, backupPath: fixture.backupPath,
+      targetWorkspaceId: "workspace-b", incoming });
+
+    expect(readHeader(fixture.targetPath, "referenced")?.value).toBe("after");
+    const database = new sqlite.DatabaseSync(fixture.targetPath, { readOnly: true });
+    try { expect(database.prepare("SELECT id, workspace FROM unknownChild").all()).toEqual([{ id: "child", workspace: "workspace-b" }]); }
+    finally { database.close(); }
+  });
+
+  it("rechecks cascading foreign keys introduced after the verified backup", async () => {
+    const fixture = await applyFixture();
+    insertText(fixture.database, "referenced", "before");
+    fixture.database.close();
+    await expect(applyWorkspaceDatabaseSnapshot({
+      targetPath: fixture.targetPath, backupPath: fixture.backupPath, targetWorkspaceId: "workspace-b",
+      base: makeSnapshot("workspace-a", { ItemTable: { referenced: text("before") } }),
+      incoming: makeSnapshot("workspace-a", {}),
+      hooks: { beforeDestructiveWrite: async () => {
+        const database = new sqlite.DatabaseSync(fixture.targetPath);
+        try {
+          database.exec("CREATE TABLE unknownChild (id TEXT PRIMARY KEY, parentKey TEXT REFERENCES ItemTable(key) ON DELETE CASCADE)");
+          database.prepare("INSERT INTO unknownChild VALUES (?, ?)").run("child", "referenced");
+        } finally { database.close(); }
+      } },
+    })).rejects.toThrow("retained rows through a foreign key action");
+
+    expect(readValue(fixture.targetPath, "referenced")?.value).toBe("before");
+    expect(readValue(fixture.backupPath, "referenced")?.value).toBe("before");
+    const database = new sqlite.DatabaseSync(fixture.targetPath, { readOnly: true });
+    try { expect(database.prepare("SELECT id, parentKey FROM unknownChild").all()).toEqual([{ id: "child", parentKey: "referenced" }]); }
+    finally { database.close(); }
+  });
+
+  it("preserves a deferred cycle inside a known table when deletion would cascade", async () => {
+    const fixture = await applyFixture();
+    fixture.database.exec("DROP TABLE ItemTable; CREATE TABLE ItemTable(key TEXT UNIQUE ON CONFLICT REPLACE, value BLOB REFERENCES ItemTable(key) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED)");
+    fixture.database.exec("BEGIN; INSERT INTO ItemTable VALUES ('parent', 'child'); INSERT INTO ItemTable VALUES ('child', 'parent'); COMMIT");
+    fixture.database.close();
+
+    await expect(applyWorkspaceDatabaseSnapshot({
+      targetPath: fixture.targetPath, backupPath: fixture.backupPath, targetWorkspaceId: "workspace-b",
+      base: makeSnapshot("workspace-a", { ItemTable: { parent: text("child") } }),
+      incoming: makeSnapshot("workspace-a", {}),
+    })).rejects.toThrow("retained rows through a foreign key action");
+
+    expect(readValue(fixture.targetPath, "parent")?.value).toBe("child");
+    expect(readValue(fixture.targetPath, "child")?.value).toBe("parent");
+    await expect(stat(fixture.backupPath)).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  it.each(["insert", "update"])("does not let schema REPLACE policies delete another local row during %s", async mode => {
+    const fixture = await applyFixture();
+    fixture.database.exec("DROP TABLE cursorDiskKV; CREATE TABLE cursorDiskKV(key TEXT UNIQUE ON CONFLICT REPLACE, value BLOB UNIQUE ON CONFLICT REPLACE)");
+    fixture.database.prepare("INSERT INTO cursorDiskKV VALUES (?, ?)").run("retained", "retained-value");
+    if (mode === "update") fixture.database.prepare("INSERT INTO cursorDiskKV VALUES (?, ?)").run("incoming", "before");
+    fixture.database.close();
+
+    await expect(applyWorkspaceDatabaseSnapshot({
+      targetPath: fixture.targetPath, backupPath: fixture.backupPath, targetWorkspaceId: "workspace-b",
+      incoming: makeSnapshot("workspace-a", { cursorDiskKV: { incoming: text("retained-value") } }),
+    })).rejects.toThrow("UNIQUE constraint failed");
+
+    const database = new sqlite.DatabaseSync(fixture.targetPath, { readOnly: true });
+    try {
+      expect(database.prepare("SELECT key, value FROM cursorDiskKV ORDER BY key").all()).toEqual(mode === "update" ?
+        [{ key: "incoming", value: "before" }, { key: "retained", value: "retained-value" }] :
+        [{ key: "retained", value: "retained-value" }]);
+    } finally { database.close(); }
+  });
+
   it("hashes the complete mapped post-write snapshot before commit", async () => {
     const fixture = await applyFixture({ composerHeaders: true, subagentTypeName: true });
     insertText(fixture.database, "shared", "before");

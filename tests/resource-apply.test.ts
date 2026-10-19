@@ -452,6 +452,58 @@ describeWithBackup("extension enablement over a NULL disabled list", () => {
 });
 
 describeWithBackup("non-global resource apply with backups", () => {
+  it.each(["source", "target", "unmapped"] as const)("respects workspace exclusions before acknowledging a %s tombstone", async mode => {
+    const fixture = await createMappedWorkspaceFixture();
+    const prepared = await workspaceDatabaseChange(fixture, "workspace-a", "notepadData");
+    prepared.change.operation = "delete";
+    delete prepared.content;
+    prepared.change.metadata = { ...prepared.change.metadata, workspaceUri: mode === "source" ?
+      "vscode-remote://ssh-remote+source/home/fixture/project" : null };
+    fixture.request.syncOptions.ignoredWorkspaces = mode === "source" ?
+      ["vscode-remote://ssh-remote+source/*"] : ["file://*"];
+    if (mode === "unmapped") fixture.request.workspaceMappings = {};
+    const original = await readFile(fixture.targetPath);
+
+    const result = await applyNonGlobalChanges(fixture.request, [prepared]);
+
+    expect(result.applied).toEqual(mode === "unmapped" ? [prepared.change.resourceId] : []);
+    expect(result.retainedLocal).toEqual(mode === "unmapped" ? [prepared.change.resourceId] : []);
+    expect(result.skipped).toHaveLength(1);
+    expect(result.skipped[0]).toContain(mode === "unmapped" ? "tombstone retained" : "excluded by cursorSettingSync.ignoredWorkspaces");
+    expect(result.failures).toEqual([]);
+    expect(result.backups).toEqual([]);
+    expect(await readFile(fixture.targetPath)).toEqual(original);
+  });
+
+  it.each(["source", "target"] as const)("preserves database and plain files when the %s workspace is now excluded", async excluded => {
+    const fixture = await createMappedWorkspaceFixture();
+    const sourceUri = "vscode-remote://ssh-remote+source/home/fixture/project";
+    const databaseChange = await workspaceDatabaseChange(fixture, "workspace-a", "notepadData");
+    databaseChange.change.metadata = { ...databaseChange.change.metadata,
+      workspaceUri: excluded === "source" ? sourceUri : null };
+    const relativePath = "workspace-a/notepads.json";
+    const plainPath = join(dirname(fixture.targetPath), "notepads.json");
+    const originalPlain = Buffer.from("fixture local notepad file");
+    await writeFile(plainPath, originalPlain);
+    const originalDatabase = await readFile(fixture.targetPath);
+    const plainChange: PreparedHelperChange = { change: { ...databaseChange.change,
+      resourceId: workspaceStorageResourceId(relativePath), metadata: {
+        ...databaseChange.change.metadata, relativePath,
+      } }, content: Buffer.from("fixture incoming notepad file") };
+    fixture.request.syncOptions.ignoredWorkspaces = excluded === "source" ?
+      ["vscode-remote://ssh-remote+source/*"] : ["file://*"];
+
+    const result = await applyNonGlobalChanges(fixture.request, [databaseChange, plainChange]);
+
+    expect(result.applied).toEqual([]);
+    expect(result.skipped).toHaveLength(2);
+    expect(result.skipped.every(reason => reason.includes("excluded by cursorSettingSync.ignoredWorkspaces"))).toBe(true);
+    expect(result.failures).toEqual([]);
+    expect(result.backups).toEqual([]);
+    expect(await readFile(fixture.targetPath)).toEqual(originalDatabase);
+    expect(await readFile(plainPath)).toEqual(originalPlain);
+  });
+
   it("acknowledges the mapped workspace overlay across rescans while preserving new local changes", async () => {
     const fixture = await createMappedWorkspaceFixture();
     const target = new DatabaseSync(fixture.targetPath);

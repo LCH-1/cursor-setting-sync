@@ -55,6 +55,21 @@ describe("the SSH targets merge", () => {
     ]);
   });
 
+  it.each(["__proto__", "constructor", "toString"])("preserves %s as an ordinary host while merging folder history", (host) => {
+    const preferred = targets({ [host]: ["/fixture/recent", "/fixture/shared"] });
+    const other = targets({ [host]: ["/fixture/shared", "/fixture/older"], ordinary: ["/fixture/peer"] });
+    const preferredBefore = Buffer.from(preferred), otherBefore = Buffer.from(other);
+
+    const merged = parsed(mergeRemoteTargetsBuffers(preferred, other));
+
+    expect(Object.hasOwn(merged, host)).toBe(true);
+    expect(merged[host]).toEqual(["/fixture/recent", "/fixture/shared", "/fixture/older"]);
+    expect(merged.ordinary).toEqual(["/fixture/peer"]);
+    expect(Object.keys(merged)).toEqual([host, "ordinary"]);
+    expect(preferred).toEqual(preferredBefore);
+    expect(other).toEqual(otherBefore);
+  });
+
   it("declines a shape it does not know rather than guessing", () => {
     const valid = targets({ nas: ["/x"] });
     for (const broken of [

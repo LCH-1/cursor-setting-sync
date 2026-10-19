@@ -21,6 +21,10 @@ Cursor Setting Sync securely synchronizes Cursor configuration, allowlisted work
 
 Normal synchronization automatically rechecks deferred workspace mappings. An identical ID or uniquely matching project URI resolves without a separate command; ambiguous SSH aliases and folder names remain protected. Ready database work appears as `Queued`; work waiting only for a mapping or complete source appears as `Deferred`, with every deferral reason shown.
 
+**Show Diagnostics** separates ready, deferred, and deliberately excluded counts and includes bounded summaries of current offline-helper requests, locks, and cancellation markers. These helper summaries omit original payloads, backup paths, and setting values. A live PID does not establish process identity, and collecting diagnostics does not change queues or lock files.
+
+An independent helper continues replacement during shutdown, and concurrent apply requests are serialized. Offline writes recheck current exclusions and local rows, and reject database constraints that could indirectly change retained rows.
+
 For different SSH aliases with the same full path, the extension groups connection proposals under **Review & Connect**. Review server names and paths, then approve them in one list; connections are remembered on this PC. You can also register the original shared SSH folder without opening each project. After Cursor exits normally, an approved new context can initialize its workspace database from a validated incoming snapshot without replacing an existing database. Remote path case is preserved, multiple candidates are never chosen arbitrarily, and no SSH connection is executed. **Map Pending Workspaces…** can reopen the review later.
 
 The shutdown helper also searches extension-managed local database backups for missing chat continuation blobs using bounded, read-only lookups. It preserves the authenticated conversation core and verifies content hashes and the entire continuation closure before publishing a complete child. Partial finds or unavailable originals remain deferred. Users do not need to extract archives or run recovery scripts.

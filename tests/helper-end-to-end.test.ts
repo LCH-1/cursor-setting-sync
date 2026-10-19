@@ -1,4 +1,4 @@
-import { execFile, execFileSync } from "node:child_process";
+import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, readdir, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -16,7 +16,8 @@ import { pathExists, readJsonFile, writeJsonAtomic } from "../src/platform/files
 import type { HelperChange, HelperRequest, HelperResult } from "../src/helper/types";
 import type { ResourceSnapshot } from "../src/types";
 import type { CursorPaths } from "../src/platform/paths";
-import { parseCursorProcessIds } from "../src/platform/compatibility";
+import { cursorIsRunning } from "./support/cursorProcesses";
+import { survivingCursorProcessIds } from "../src/helper/processClassification";
 import { INCOMPLETE_CHAT_CONTINUATION_BLOCK_REASON } from "../src/sync/chatContinuationPolicy";
 import { buildChatTipEnrichmentCandidateIndex } from "../src/chat/enrichment";
 import { extractCursorSchema, findCursorSchemaGaps, validateCursorSnapshot, type CursorSchemaSnapshot } from "../src/monitor/cursorSchema";
@@ -38,75 +39,6 @@ import { finalChatScanFailureDetail } from "../src/sync/chatVerificationPolicy";
 const HELPER = join(__dirname, "..", "dist", "helper.js");
 const COMPOSER = "3f8f0a52-2f21-4a53-9f6b-1a2b3c4d5e6f";
 const temporaryRoots: string[] = [];
-
-/**
- * The helper's first act is to wait for every Cursor process to exit, so this
- * can only run on a machine where Cursor is closed - on a developer's machine
- * it would otherwise sit in that wait until the timeout, which is the helper
- * behaving correctly rather than a failure. Run `npm test` with Cursor closed
- * to include it.
- */
-function cursorIsRunning(): boolean {
-  try {
-    const listing =
-      process.platform === "win32"
-        ? execFileSync("tasklist", [
-            "/FI",
-            "IMAGENAME eq Cursor.exe",
-            "/FO",
-            "CSV",
-            "/NH",
-          ], { windowsHide: true, timeout: 10_000, stdio: ["ignore", "pipe", "pipe"] }).toString()
-        : execFileSync("ps", ["-axo", "pid=,comm="], { timeout: 10_000, stdio: ["ignore", "pipe", "pipe"] }).toString();
-    const pids = parseCursorProcessIds(listing, process.platform);
-    if (process.platform !== "win32" || pids.length === 0) return pids.length > 0;
-    let classification: string | null = null;
-    try {
-      classification = execFileSync("powershell", [
-        "-NoProfile", "-NonInteractive", "-Command",
-        "Get-CimInstance Win32_Process -Filter \"Name='Cursor.exe'\" | Select-Object ProcessId,CommandLine | ConvertTo-Json -Compress",
-      ], { windowsHide: true, timeout: 15_000, stdio: ["ignore", "pipe", "pipe"] }).toString();
-    } catch { /* An unclassified survivor keeps counting. */ }
-    return survivingCursorProcessIds(pids, classification).length > 0;
-  } catch {
-    return true;
-  }
-}
-
-function survivingCursorProcessIds(pids: readonly number[], classification: string | null): number[] {
-  if (classification === null) return [...pids];
-  let value: unknown;
-  try { value = JSON.parse(classification); } catch { return [...pids]; }
-  const rows: unknown[] = Array.isArray(value) ? value : [value];
-  const commands = new Map<number, string | null>();
-  for (const row of rows) {
-    if (typeof row !== "object" || row === null || Array.isArray(row) ||
-      !("ProcessId" in row) || typeof row.ProcessId !== "number" ||
-      !Number.isSafeInteger(row.ProcessId) || row.ProcessId <= 0) return [...pids];
-    commands.set(row.ProcessId, commands.has(row.ProcessId) ? null :
-      "CommandLine" in row && typeof row.CommandLine === "string" ? row.CommandLine : null);
-  }
-  return pids.filter(pid => !isExactCrashpadCommand(commands.get(pid)));
-}
-
-function isExactCrashpadCommand(command: string | null | undefined): boolean {
-  if (command == null || command.includes('\\"')) return false;
-  const words: string[] = [];
-  let quoted = false;
-  let word = "";
-  for (const character of command) {
-    if (character === '"') quoted = !quoted;
-    else if (/\s/.test(character) && !quoted) {
-      if (word !== "") words.push(word);
-      word = "";
-    } else word += character;
-  }
-  if (quoted) return false;
-  if (word !== "") words.push(word);
-  if (words.length < 2 || !/^(?:.*[\\/])?Cursor\.exe$/i.test(words[0]!)) return false;
-  const types = words.slice(1).filter(argument => argument.startsWith("--type="));
-  return types.length === 1 && types[0] === "--type=crashpad-handler";
-}
 
 const releaseRun =
   process.env.CI === "true" || process.env.REQUIRE_SQLITE_BACKUP === "1";

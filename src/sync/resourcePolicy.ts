@@ -33,6 +33,7 @@ export const PERMANENT_EXCLUSION_REASONS = [
   "workspaceStorage synchronization is disabled in settings.",
   "This workspace is excluded by cursorSettingSync.ignoredWorkspaces on this computer.",
   "This workspace storage belongs to a window with no folder open, so it has no counterpart on this computer.",
+  "The mapped target workspace is excluded by cursorSettingSync.ignoredWorkspaces on this computer.",
 ] as const;
 
 /** True for a hold that only a settings change will lift. */

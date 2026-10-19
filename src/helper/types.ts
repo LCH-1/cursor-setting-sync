@@ -38,6 +38,7 @@ export interface HelperRequest {
   cursorDataSchema?: string;
   expectedVscodeVersion: string;
   extensionVersion: string;
+  finalizerHandoff?: { version: 1; nonce: string; keyProof: string };
   paths: CursorPaths;
   changes: HelperChange[];
   workspaceMappings: Record<string, string>;

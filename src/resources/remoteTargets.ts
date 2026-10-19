@@ -73,7 +73,7 @@ export function mergeRemoteTargetsBuffers(
     return { status: "conflict" };
   }
 
-  const merged: Record<string, string[]> = {};
+  const merged = Object.create(null) as Record<string, string[]>;
   const hosts: string[] = [];
   for (const host of [
     ...Object.keys(preferredValue.hosts),

@@ -1,6 +1,7 @@
+import { inertCursorProcessIds } from "./processClassification";
 import { execFile, spawn } from "node:child_process";
 import { promisify } from "node:util";
-import { readFile, readdir, rm, stat } from "node:fs/promises";
+import { readFile, readdir, rm } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { inspectSqliteCapabilities, openDatabase } from "../platform/sqlite";
 import {
@@ -11,7 +12,6 @@ import {
 import {
   CURSOR_EXIT_WAIT_MS,
   FINALIZER_EXIT_WAIT_MS,
-  FINALIZER_LOCK_TRUST_MS,
   APPLY_FAILURE_BLOCK_PREFIX,
   HELPER_REQUEST_VERSION,
   MAX_HELPER_APPLY_WORK_BYTES,
@@ -40,6 +40,7 @@ import {
 } from "../platform/files";
 import { commitAndPush, isGitRepository, pullLatest } from "../platform/git";
 import { acquireFileLock, type FileLock } from "../platform/lock";
+import { acquireHandoffFinalizerLock, finalizerHandoffAckName, isFinalizerCancelled, validateFinalizerHandoff } from "./finalizerHandoff";
 import {
   readRepositoryManifest,
   SyncRepository,
@@ -191,6 +192,7 @@ async function run(): Promise<void> {
   let request: HelperRequest | null = null;
   let cursorExitConfirmed = false;
   let finalizerLock: FileLock | null = null;
+  let validatedHandoff = false;
   const collected: CollectedBackups = {
     backupPath: null,
     backups: [],
@@ -205,6 +207,8 @@ async function run(): Promise<void> {
     if (masterKey.byteLength !== 32) {
       throw new Error("The helper received an invalid repository key.");
     }
+    validateFinalizerHandoff(request, masterKey);
+    validatedHandoff = request.finalizerHandoff !== undefined;
     await assertRuntimeVersion(request);
     // Re-read the installed schema in the helper; the request is not proof of the target format.
     delete request.cursorDataSchema;
@@ -227,16 +231,16 @@ async function run(): Promise<void> {
       return;
     }
     if (request.mode === "final-export") {
-      finalizerLock = await acquireFileLock(
-        join(request.storageRoot, "shutdown-finalizer.lock"),
-      );
+      finalizerLock = request.finalizerHandoff === undefined
+        ? await acquireFileLock(join(request.storageRoot, "shutdown-finalizer.lock"))
+        : await acquireHandoffFinalizerLock(request, () => isFinalizerCancelled(request!));
       if (finalizerLock === null) {
         await writeResult(
           request,
           successResult(
             request,
             [],
-            ["Another shutdown finalizer is already active."],
+            [request.finalizerHandoff === undefined ? "Another shutdown finalizer is already active." : "Final export was superseded."],
             null,
           ),
         );
@@ -383,6 +387,9 @@ async function run(): Promise<void> {
   } finally {
     await finalizerLock?.release();
     masterKey?.fill(0);
+    if (validatedHandoff && request !== null) {
+      await rm(join(request.storageRoot, finalizerHandoffAckName(request.requestId)), { force: true });
+    }
     await rm(requestPath, { force: true });
   }
 }
@@ -2611,6 +2618,7 @@ export const __testing = Object.freeze({
   intersectVerifiedApplyPage,
   finalExportApplyBlockReason,
   isEligible,
+  noOtherCursorProcesses,
   pageMayMutateGlobalDatabase,
   priorApplyBackupPaths,
   rememberLearnedChatProjectionSources,
@@ -2893,81 +2901,6 @@ async function shutdownFinalizerPid(request: HelperRequest): Promise<number | nu
   }
 }
 
-async function isFinalizerCancelled(request: HelperRequest): Promise<boolean> {
-  const path = join(request.storageRoot, "cancel-finalizers");
-  if (!(await pathExists(path))) {
-    return false;
-  }
-  // The marker itself is a bare ISO timestamp - the format every fielded
-  // finalizer can parse. A 0.0.33 build briefly shipped "iso\npid" here, which
-  // a still-running 0.0.32 finalizer read as NaN and therefore NEVER stood
-  // down for; the writer identity lives in a sidecar now so the marker bytes
-  // stay backward-parseable forever.
-  const lines = (await readFile(path, "utf8")).trim().split(/\r?\n/);
-  const timestamp = Date.parse(lines[0] ?? "");
-  if (!Number.isFinite(timestamp) || timestamp < Date.parse(request.createdAt)) {
-    return false;
-  }
-  // A cancel is a promise that its writer follows through - with a quit, or
-  // with a replacement finalizer. What a dead writer means depends on which:
-  //  - a "quit" handoff's writer is EXPECTED to die (the window is closing),
-  //    so the marker stays valid for the grace window;
-  //  - a "restart" handoff's writer dying means no replacement will ever be
-  //    armed, so honoring its marker would strip the session of its only
-  //    exporter - the marker is void the moment the writer is gone.
-  const owner = await readCancelOwner(request);
-  if (
-    owner !== null &&
-    Number.isFinite(owner.pid) &&
-    (owner.stamp === undefined || owner.stamp === lines[0])
-  ) {
-    // A sidecar bound to a DIFFERENT marker is a stranded leftover (its
-    // writer crashed between the sidecar and marker writes) and must not
-    // speak for the marker actually present - fall through to the legacy
-    // reading instead.
-    if (isProcessAlive(owner.pid)) {
-      return true;
-    }
-    if (owner.kind === "restart") {
-      return false;
-    }
-    return Date.now() - timestamp < CANCEL_MARKER_GRACE_MS;
-  }
-  // Legacy two-line marker or no sidecar (a 0.0.32 writer): pid from line 2
-  // when present, otherwise the grace window alone.
-  const legacyPid = Number.parseInt(lines[1] ?? "", 10);
-  if (Number.isFinite(legacyPid) && isProcessAlive(legacyPid)) {
-    return true;
-  }
-  return Date.now() - timestamp < CANCEL_MARKER_GRACE_MS;
-}
-
-async function readCancelOwner(
-  request: HelperRequest,
-): Promise<{ pid: number; kind: "restart" | "quit"; stamp?: string } | null> {
-  try {
-    const raw = JSON.parse(
-      await readFile(join(request.storageRoot, "cancel-finalizers-owner"), "utf8"),
-    ) as { pid?: unknown; kind?: unknown; stamp?: unknown };
-    if (
-      typeof raw.pid !== "number" ||
-      (raw.kind !== "restart" && raw.kind !== "quit")
-    ) {
-      return null;
-    }
-    return {
-      pid: raw.pid,
-      kind: raw.kind,
-      ...(typeof raw.stamp === "string" ? { stamp: raw.stamp } : {}),
-    };
-  } catch {
-    return null;
-  }
-}
-
-/** How long an unowned cancel marker is still trusted; a live handoff takes seconds. */
-const CANCEL_MARKER_GRACE_MS = 60_000;
-
 async function acquireSyncLock(
   storageRoot: string,
   timeoutMs: number,
@@ -2989,46 +2922,13 @@ async function noOtherCursorProcesses(request: HelperRequest): Promise<boolean> 
 }
 
 /**
- * The shutdown finalizer's pid, when one holds a live lock.
- *
- * A finalizer is a headless `Cursor.exe` of this extension's own making, and
- * once it is past its own wait it stops re-checking the cancel file - so it
- * stays in the process table for as long as its export takes, which on a
- * repository with a thousand workspaceStorage resources is minutes. An apply
- * helper counted it as a running Cursor and gave up after its 180 seconds,
- * reporting "1 Cursor process(es) are still running" about a process the user
- * cannot close and must not kill.
- *
- * Excluding it is safe because it is not what the wait is for: exclusivity
- * against a real Cursor is unaffected, and the two helpers still serialize
- * against each other on `sync.lock`, which is the actual mutex.
- *
- * The lock's own liveness rule is applied before trusting the pid, because a
- * stale lock naming a recycled pid would remove a genuine Cursor from the list.
- */
-async function liveFinalizerPid(request: HelperRequest): Promise<number | null> {
-  const path = join(request.storageRoot, "shutdown-finalizer.lock");
-  try {
-    const [raw, stats] = await Promise.all([readFile(path, "utf8"), stat(path)]);
-    if (Date.now() - stats.mtimeMs > FINALIZER_LOCK_TRUST_MS) {
-      return null;
-    }
-    const pid = (JSON.parse(raw) as { pid?: unknown }).pid;
-    return typeof pid === "number" && isProcessAlive(pid) ? pid : null;
-  } catch {
-    return null;
-  }
-}
-
-/**
  * Every live Cursor process except this helper, which is itself spawned as
  * `Cursor.exe` with ELECTRON_RUN_AS_NODE and would otherwise wait for itself.
  */
 async function otherCursorProcessIds(
-  request: HelperRequest,
+  _request: HelperRequest,
 ): Promise<number[]> {
   const platform = process.platform;
-  const finalizerPid = await liveFinalizerPid(request);
   const { stdout } =
     platform === "win32"
       ? await execFileAsync(
@@ -3038,7 +2938,7 @@ async function otherCursorProcessIds(
         )
       : await execFileAsync("ps", ["-axo", "pid=,comm="], { timeout: 10_000 });
   const survivors = parseCursorProcessIds(stdout, platform).filter(
-    (pid) => pid !== process.pid && pid !== finalizerPid,
+    (pid) => pid !== process.pid,
   );
   if (survivors.length === 0) {
     return survivors;
@@ -3046,69 +2946,6 @@ async function otherCursorProcessIds(
   const inert = await inertCursorProcessIds(survivors, platform);
   return survivors.filter((pid) => !inert.has(pid));
 }
-
-/**
- * Cursor processes that are not Cursor: children that share the executable name
- * but hold nothing and can outlive the application.
- *
- * `crashpad-handler` is the one that matters. It exists to catch a crash during
- * shutdown, so it is deliberately among the last to go and on Windows it is
- * routinely orphaned entirely - one machine sat with a single crashpad-handler
- * and no window at all, and every helper waited its whole budget for a process
- * that was never going to exit. It opens no database; treating it as a running
- * Cursor is simply wrong.
- *
- * The classification needs command lines, which `tasklist` does not give, so it
- * is done only once survivors exist - the ordinary case is none - and the
- * answer is cached for the rest of this process's wait, since a pid that is a
- * crash handler does not become something else.
- */
-const inertCursorPids = new Set<number>();
-const classifiedCursorPids = new Set<number>();
-
-async function inertCursorProcessIds(
-  survivors: readonly number[],
-  platform: NodeJS.Platform,
-): Promise<Set<number>> {
-  if (survivors.every((pid) => classifiedCursorPids.has(pid))) {
-    return inertCursorPids;
-  }
-  try {
-    const { stdout } =
-      platform === "win32"
-        ? await execFileAsync(
-            "powershell",
-            [
-              "-NoProfile",
-              "-NonInteractive",
-              "-Command",
-              "Get-CimInstance Win32_Process -Filter \"Name='Cursor.exe'\" | ForEach-Object { \"$($_.ProcessId) $($_.CommandLine)\" }",
-            ],
-            { windowsHide: true, timeout: 15_000 },
-          )
-        : await execFileAsync("ps", ["-axo", "pid=,command="], {
-            timeout: 15_000,
-          });
-    for (const line of stdout.split(/\r?\n/)) {
-      const match = /^\s*(\d+)\s+(.*)$/.exec(line);
-      const pid = Number(match?.[1]);
-      if (!Number.isSafeInteger(pid) || pid === 0) {
-        continue;
-      }
-      classifiedCursorPids.add(pid);
-      if (INERT_CURSOR_PROCESS.test(match?.[2] ?? "")) {
-        inertCursorPids.add(pid);
-      }
-    }
-  } catch {
-    // Without command lines every survivor keeps counting, which is the
-    // behaviour that existed before this and errs towards waiting rather than
-    // towards writing while Cursor is alive.
-  }
-  return inertCursorPids;
-}
-
-const INERT_CURSOR_PROCESS = /--type=crashpad-handler\b/;
 
 function isProcessAlive(pid: number): boolean {
   try {

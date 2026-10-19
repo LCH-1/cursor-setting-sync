@@ -57,6 +57,7 @@ import {
 } from "../chat/workspace";
 import {
   isBackedUpWorkspaceStorageFile,
+  isIgnoredWorkspaceUri,
   isWorkspaceStateDatabasePath,
   validateWorkspaceStorageRelativePath,
   workspaceStorageResourceId,
@@ -68,6 +69,7 @@ import {
   serializeWorkspaceDatabaseSnapshot,
 } from "./workspaceDatabaseMerge";
 import { filterPortableWorkspaceRows } from "../resources/workspaceStatePolicy";
+import { createIgnoreMatcher } from "../resources/ignorePatterns";
 import { bootstrapApprovedRemoteWorkspaceDatabase } from "./remoteWorkspaceBootstrap";
 
 const execFileAsync = promisify(execFile);
@@ -131,6 +133,7 @@ export async function applyNonGlobalChanges(
   const retainedLocalHashes: Record<string, string> = {};
   const failures: string[] = [];
   const failureByResourceId: Record<string, string> = {};
+  const ignoredWorkspaces = createIgnoreMatcher(request.syncOptions.ignoredWorkspaces ?? []);
   const localWorkspaces =
     request.syncOptions.syncWorkspaceStorage &&
     prepared.some((item) => item.change.kind === "workspace-storage")
@@ -163,6 +166,21 @@ export async function applyNonGlobalChanges(
           throw new Error(`workspaceStorage metadata does not match ${change.resourceId}.`);
         }
         const workspaceUri = metadataStringOrNull(change.metadata, "workspaceUri");
+        if (isIgnoredWorkspaceUri(workspaceUri, ignoredWorkspaces)) {
+          skipped.push(`${change.resourceId}: workspace is excluded by cursorSettingSync.ignoredWorkspaces`);
+          continue;
+        }
+        const mappedWorkspaceId = resolveTargetWorkspace(
+          workspaceId,
+          workspaceUri,
+          localWorkspaces,
+          request.workspaceMappings,
+        );
+        const targetWorkspaceUri = localWorkspaces.find(workspace => workspace.id === mappedWorkspaceId)?.uri ?? null;
+        if (isIgnoredWorkspaceUri(targetWorkspaceUri, ignoredWorkspaces)) {
+          skipped.push(`${change.resourceId}: target workspace is excluded by cursorSettingSync.ignoredWorkspaces`);
+          continue;
+        }
         if (change.operation === "delete") {
           // Retained, not deleted - so the projection has to record a
           // retained-local hash, exactly like the ignored-extension branch
@@ -174,12 +192,6 @@ export async function applyNonGlobalChanges(
           retainedLocal.push(change.resourceId);
           continue;
         }
-        const mappedWorkspaceId = resolveTargetWorkspace(
-          workspaceId,
-          workspaceUri,
-          localWorkspaces,
-          request.workspaceMappings,
-        );
         if (mappedWorkspaceId === null) {
           skipped.push(`${change.resourceId}: workspace mapping required`);
           continue;
@@ -215,7 +227,7 @@ export async function applyNonGlobalChanges(
             registerBackup,
             exemptBackupPaths,
             ensureExclusiveAccess,
-            localWorkspaces.find(workspace => workspace.id === mappedWorkspaceId)?.uri ?? null,
+            targetWorkspaceUri,
           );
           if (appliedHash !== change.semanticHash) {
             retainedLocal.push(change.resourceId);

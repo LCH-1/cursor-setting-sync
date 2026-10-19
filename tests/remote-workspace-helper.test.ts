@@ -5,13 +5,15 @@ import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promis
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { registerRemoteWorkspaceIdentity } from "../src/chat/remoteWorkspaceRegistration";
 import type { HelperRequest, HelperResult } from "../src/helper/types";
+import { finalizerHandoffKeyProof, writeFinalizerCancelMarker } from "../src/helper/finalizerHandoff";
 import { captureWorkspaceDatabaseSnapshot, serializeWorkspaceDatabaseSnapshot } from "../src/helper/workspaceDatabaseMerge";
 import { extractCursorSchema, findCursorSchemaGaps, validateCursorSnapshot, type CursorSchemaSnapshot } from "../src/monitor/cursorSchema";
 import { readJsonFile, writeJsonAtomic } from "../src/platform/files";
 import type { CursorPaths } from "../src/platform/paths";
+import { acquireFileLock } from "../src/platform/lock";
 import { sha256 } from "../src/protocol/canonical";
 import { EventReconciler } from "../src/protocol/reconciler";
 import { SyncRepository } from "../src/protocol/repository";
@@ -36,6 +38,90 @@ describe("registered workspace helper prerequisites", () => {
 });
 
 describe.skipIf(!nativeBundleRun || !existsSync(helperPath))("registered workspace through the built offline helper", () => {
+  it("keeps the fully keyed independent successor alive beyond the host's five-second shutdown deadline", async () => {
+    const f = await createFixture("final-export");
+    const oldLock = await acquireFileLock(join(f.request.storageRoot, "shutdown-finalizer.lock"));
+    expect(oldLock).not.toBeNull();
+    const previousTip = structuredClone(f.repository.state.tips[f.resourceId]);
+    const requestPath = join(f.request.storageRoot, `helper-request-${f.request.requestId}.json`);
+    const readyPath = join(f.request.storageRoot, "parent-launched.json");
+    const resultPath = join(f.request.storageRoot, `helper-result-${f.request.requestId}.json`);
+    const parentSource = `const {spawn}=require('node:child_process');const fs=require('node:fs');
+      let key='';process.stdin.on('data',c=>key+=c);process.stdin.on('end',()=>{
+        const child=spawn(process.execPath,[${JSON.stringify(helperPath)},${JSON.stringify(requestPath)}],
+          {detached:true,windowsHide:true,stdio:['pipe','ignore','ignore']});
+        child.on('error',()=>process.exit(2));child.stdin.end(key);child.unref();
+        fs.writeFileSync(${JSON.stringify(readyPath)},JSON.stringify({pid:child.pid}));
+        setTimeout(()=>process.exit(0),5000);
+      });`;
+    const parent = execFile(process.execPath, ["-e", parentSource], { timeout: 15_000, windowsHide: true });
+    const parentExit = new Promise<void>((resolve, reject) => {
+      parent.once("error", reject);
+      parent.once("exit", (code, signal) => code === 0 && signal === null ? resolve() : reject(new Error("Synthetic extension host did not exit normally.")));
+    });
+    try {
+      f.request.extensionHostPid = parent.pid!;
+      f.request.finalizerHandoff = { version: 1, nonce: randomUUID(), keyProof: "" };
+      f.request.finalizerHandoff.keyProof = finalizerHandoffKeyProof(f.request, Buffer.from(f.repository.masterKey));
+      await writeJsonAtomic(requestPath, f.request);
+      parent.stdin?.end(`${Buffer.from(f.repository.masterKey).toString("base64")}\n`);
+      await vi.waitFor(async () => {
+        const ready = await readJsonFile<{pid: number}>(readyPath);
+        const owner = await readJsonFile<{pid: number; requestId: string; nonce: string}>(join(f.request.storageRoot, "cancel-finalizers-owner"));
+        expect(owner).toMatchObject({ pid: ready.pid, requestId: f.request.requestId, nonce: f.request.finalizerHandoff!.nonce });
+        expect(owner.pid).not.toBe(parent.pid);
+        expect(owner.pid).not.toBe(process.pid);
+      }, { timeout: 10_000 });
+      await parentExit;
+      expect(existsSync(resultPath)).toBe(false);
+      expect(existsSync(f.targetDatabase)).toBe(false);
+      expect(await readJsonFile<{pid: number}>(oldLock!.path)).toMatchObject({ pid: process.pid });
+      await f.repository.refreshState();
+      expect(f.repository.state.pendingDatabaseChanges).toHaveLength(1);
+      await oldLock!.release();
+      let result!: HelperResult;
+      await vi.waitFor(async () => { result = await readJsonFile<HelperResult>(resultPath); }, { timeout: 40_000 });
+      expect(result).toMatchObject({ success: true, error: null, applied: [f.resourceId], warnings: [] });
+      expect(capturePortableState(f.targetDatabase).content).toEqual(f.incomingContent);
+      await f.repository.refreshState();
+      expect(f.repository.state.pendingDatabaseChanges).toEqual([]);
+      expect(f.repository.state.projections[f.resourceId]?.versionId).toBe(f.versionId);
+      expect(f.repository.state.tips[f.resourceId]).toEqual(previousTip);
+    } finally {
+      parent.stdin?.end();
+      await parentExit;
+      await oldLock!.release();
+      await writeFinalizerCancelMarker(f.request.storageRoot, "quit");
+      await vi.waitFor(async () => { await readJsonFile<HelperResult>(resultPath); }, { timeout: 40_000 });
+    }
+  }, 75_000);
+
+  it.each(["wrong", "truncated"] as const)("preserves the existing exporter and its cancellation state before a %s key can take over", async keyMode => {
+    const f = await createFixture("final-export");
+    f.request.finalizerHandoff = { version: 1, nonce: randomUUID(), keyProof: "" };
+    f.request.finalizerHandoff.keyProof = finalizerHandoffKeyProof(f.request, Buffer.from(f.repository.masterKey));
+    const oldLock = await acquireFileLock(join(f.request.storageRoot, "shutdown-finalizer.lock"));
+    expect(oldLock).not.toBeNull();
+    const marker = Buffer.from("2020-01-01T00:00:00.000Z");
+    const owner = Buffer.from(JSON.stringify({ pid: process.pid, kind: "restart" }));
+    await writeFile(join(f.request.storageRoot, "cancel-finalizers"), marker);
+    await writeFile(join(f.request.storageRoot, "cancel-finalizers-owner"), owner);
+    const lockBytes = await readFile(oldLock!.path);
+    try {
+      const key = Buffer.from(f.repository.masterKey);
+      if (keyMode === "wrong") key[0] = key[0]! ^ 1;
+      const result = await runHelper(f, keyMode === "wrong" ? key : key.subarray(0, 16));
+      expect(result.success).toBe(false);
+      expect(result.applied).toEqual([]);
+      expect(existsSync(f.targetDatabase)).toBe(false);
+      expect(await readFile(oldLock!.path)).toEqual(lockBytes);
+      expect(await readFile(join(f.request.storageRoot, "cancel-finalizers"))).toEqual(marker);
+      expect(await readFile(join(f.request.storageRoot, "cancel-finalizers-owner"))).toEqual(owner);
+      await f.repository.refreshState();
+      expect(f.repository.state.pendingDatabaseChanges).toHaveLength(1);
+    } finally { await oldLock!.release(); }
+  }, 30_000);
+
   it.each(["apply-and-restart", "final-export"] as const)("creates an approved unopened workspace, acknowledges its exact foreign tip, and stays settled on the next shutdown (%s)", async mode => {
     const f = await createFixture(mode);
     const metadata = await readFile(f.metadataPath);
@@ -186,7 +272,7 @@ async function createFixture(mode: "apply-and-restart" | "final-export") {
     metadataPath: join(paths.workspaceStorageRoot, workspaceId, "workspace.json") };
 }
 
-async function runHelper(fixture: Awaited<ReturnType<typeof createFixture>>): Promise<HelperResult> {
+async function runHelper(fixture: Awaited<ReturnType<typeof createFixture>>, key = Buffer.from(fixture.repository.masterKey)): Promise<HelperResult> {
   const requestPath = join(fixture.request.storageRoot, `helper-request-${fixture.request.requestId}.json`);
   await writeJsonAtomic(requestPath, fixture.request);
   await new Promise<void>((resolve, reject) => {
@@ -194,7 +280,7 @@ async function runHelper(fixture: Awaited<ReturnType<typeof createFixture>>): Pr
       if (error !== null && error.code !== 1) reject(error instanceof Error ? error : new Error("The offline helper did not finish."));
       else resolve();
     });
-    child.stdin?.end(`${Buffer.from(fixture.repository.masterKey).toString("base64")}\n`);
+    child.stdin?.end(`${key.toString("base64")}\n`);
   });
   return readJsonFile<HelperResult>(join(fixture.request.storageRoot, `helper-result-${fixture.request.requestId}.json`));
 }

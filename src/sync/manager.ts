@@ -10,6 +10,7 @@ import {
   type FileHandle,
 } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
+import { collectOfflineApplyDiagnostics } from "../helper/diagnostics";
 import * as vscode from "vscode";
 import { canInspectChatCompatibility, crossVersionChatBlockReason, requiresCrossVersionInspection, isVersionCompatibilityBlock, chatCompatibilityTargetFingerprint } from "../chat/dataCompatibility";
 import {
@@ -1668,7 +1669,8 @@ export class SyncManager implements vscode.Disposable {
         !repository.state.pendingDatabaseChanges.some(change =>
           (change.kind === "workspace-storage" ||
             (change.kind === "chat" && change.blockedReason === WORKSPACE_MAPPING_BLOCK_REASON)) &&
-          !isPermanentExclusionReason(change.blockedReason))) return false;
+          (!isPermanentExclusionReason(change.blockedReason) ||
+            change.blockedReason === TARGET_WORKSPACE_EXCLUSION_BLOCK_REASON))) return false;
     const generation = this.configuredOpenGeneration;
     const repositoryId = this.configuration.repositoryId;
     const repositoryPath = this.configuration.repositoryPath;
@@ -1859,7 +1861,12 @@ export class SyncManager implements vscode.Disposable {
     masterKey: Buffer,
   ): Promise<void> {
     assertCompatibleForDatabaseWrite(this.compatibility);
-    if (await this.applyAlreadyInProgress()) {
+    const repositoryId = this.configuration.repositoryId;
+    const repositoryPath = this.configuration.repositoryPath;
+    const preparationStillCurrent = () => this.masterKey !== null &&
+      this.workspaceMappingCommandIsCurrent(repository, repositoryId, repositoryPath);
+    const claim = await this.markApplyInProgress();
+    if (claim === null) {
       const message =
         "Another window already started this apply; Cursor will quit when it is ready.";
       this.status.log(message);
@@ -1871,7 +1878,6 @@ export class SyncManager implements vscode.Disposable {
     // window open for a second window to commit to the same apply - two
     // helpers then each counted the other as a live Cursor and both timed
     // out having applied nothing.
-    const claim = await this.markApplyInProgress();
     let committed = false;
     try {
       // One progress notification across the WHOLE preparation, and a line per
@@ -1956,7 +1962,7 @@ export class SyncManager implements vscode.Disposable {
         clearInterval(heartbeat);
         current = null;
       });
-      if (this.disposed || this.repository !== repository || this.masterKey === null) {
+      if (!preparationStillCurrent()) {
         // Disconnect or Setup ran while this command was parked in waits;
         // quitting every window to apply into a repository this device just
         // left is not what anyone asked for.
@@ -1970,20 +1976,18 @@ export class SyncManager implements vscode.Disposable {
       // Re-stamp so a live preparer's marker never ages out mid-flight, and
       // verify no other window took the claim over in the meantime - if one
       // did, IT is committing this apply and this attempt must stand down.
-      try {
-        const marker = await readJsonFile<{ nonce?: string }>(
-          this.applyInProgressPath(),
+      if (await this.markApplyInProgress(claim) === null) {
+        this.status.log(
+          "Another window took over this apply while it was being prepared; standing down.",
         );
-        if (typeof marker.nonce === "string" && marker.nonce !== claim) {
-          this.status.log(
-            "Another window took over this apply while it was being prepared; standing down.",
-          );
-          return;
-        }
-      } catch {
-        // Marker expired or was swept; re-claim below.
+        return;
       }
-      await this.markApplyInProgress(claim);
+      if (!preparationStillCurrent()) {
+        this.status.log(
+          "Restart to Apply was abandoned: the synchronization configuration changed while it was being prepared. Nothing was applied.",
+        );
+        return;
+      }
       const changes = batch.changes;
       if (changes.length === 0) {
         const blocked = repository.state.pendingDatabaseChanges.filter(
@@ -2050,23 +2054,21 @@ export class SyncManager implements vscode.Disposable {
         this.configuration.workspaceMappings,
         this.helperSyncOptions(),
         async () => {
-          await this.clearApplyInProgress(claim);
-          // The quit was vetoed, so the helper is about to give up and write a
-          // failure nobody would otherwise read until the next launch. The
-          // consume is best-effort because `scheduleQuitVetoCheck` invokes this
-          // with `void`: a throw here would go unhandled AND cost the session
-          // its shutdown export, which is the only workspaceStorage backup
-          // there is.
           try {
-            await this.consumeHelperResults({ atStartup: false });
-          } catch (error) {
-            this.status.log(
-              `Could not read the offline helper's result: ${
-                error instanceof Error ? error.message : String(error)
-              }`,
-            );
+            await this.clearApplyClaimForRecovery(claim);
+            // A veto keeps this host alive; report its helper's outcome now.
+            try {
+              await this.consumeHelperResults({ atStartup: false });
+            } catch (error) {
+              this.status.log(
+                `Could not read the offline helper's result: ${
+                  error instanceof Error ? error.message : String(error)
+                }`,
+              );
+            }
+          } finally {
+            await this.startFinalizer();
           }
-          await this.startFinalizer();
         },
         () => {
           this.status.log(QUIT_STALLED_MESSAGE);
@@ -2080,12 +2082,9 @@ export class SyncManager implements vscode.Disposable {
         },
       );
     } catch (error) {
-      // applyAndRestart cancels the standing finalizer BEFORE it spawns the
-      // apply helper, so a launch that throws - the helper bundle mid-update,
-      // a spawn failure - would otherwise leave the session with no shutdown
-      // export at all and nothing scheduled to notice.
-      await this.clearApplyInProgress(claim);
-      await this.startFinalizer();
+      // A failed handoff must retain shutdown coverage even if claim cleanup fails.
+      try { await this.clearApplyClaimForRecovery(claim); }
+      finally { await this.startFinalizer(); }
       throw error;
     }
   }
@@ -2212,17 +2211,34 @@ export class SyncManager implements vscode.Disposable {
    * or crashed run whose cleanup never happened, and must not block the user.
    */
   private async applyAlreadyInProgress(): Promise<boolean> {
-    try {
-      const marker = await readJsonFile<{ createdAt?: string }>(
-        this.applyInProgressPath(),
-      );
-      const createdAt = Date.parse(marker.createdAt ?? "");
+    return this.withApplyClaimLock(async () => {
+      const marker = await this.readApplyInProgressMarker();
+      const createdAt = Date.parse(marker?.createdAt ?? "");
       return (
         Number.isFinite(createdAt) &&
         Date.now() - createdAt < APPLY_IN_PROGRESS_TTL_MS
       );
-    } catch {
-      return false;
+    });
+  }
+
+  private async withApplyClaimLock<T>(action: () => Promise<T>): Promise<T> {
+    // Never hold this short lease while waiting for sync.lock, dialogs, or a helper.
+    const lock = await acquireFileLockWithin(join(this.paths.extensionStorage, "apply-claim.lock"), 5_000);
+    if (lock === null) throw new Error("Another window is updating the offline apply claim. Try again in a moment.");
+    try {
+      lock.refresh();
+      return await action();
+    } finally {
+      await lock.release();
+    }
+  }
+
+  private async readApplyInProgressMarker(): Promise<{ createdAt?: string; pid?: number; nonce?: string } | null> {
+    try {
+      return await readJsonFile<{ createdAt?: string; pid?: number; nonce?: string }>(this.applyInProgressPath());
+    } catch (error) {
+      if (isMissingPathError(error) || error instanceof SyntaxError) return null;
+      throw error;
     }
   }
 
@@ -2232,36 +2248,49 @@ export class SyncManager implements vscode.Disposable {
    * consumed result, must never erase a SUCCESSOR's live claim - pid alone
    * cannot tell two attempts from the same window apart.
    */
-  private async markApplyInProgress(nonce?: string): Promise<string> {
-    const claim = nonce ?? randomUUID();
-    this.activeApplyClaim = claim;
-    await writeJsonAtomic(this.applyInProgressPath(), {
-      createdAt: new Date().toISOString(),
-      pid: process.pid,
-      nonce: claim,
+  private async markApplyInProgress(nonce?: string): Promise<string | null> {
+    return this.withApplyClaimLock(async () => {
+      const marker = await this.readApplyInProgressMarker();
+      if (nonce !== undefined) {
+        if (marker !== null && marker.nonce !== nonce) return null;
+      } else {
+        const createdAt = Date.parse(marker?.createdAt ?? "");
+        if (Number.isFinite(createdAt) && Date.now() - createdAt < APPLY_IN_PROGRESS_TTL_MS) return null;
+      }
+      const claim = nonce ?? randomUUID();
+      await writeJsonAtomic(this.applyInProgressPath(), {
+        createdAt: new Date().toISOString(),
+        pid: process.pid,
+        nonce: claim,
+      });
+      this.activeApplyClaim = claim;
+      return claim;
     });
-    return claim;
   }
 
   /** Removes the marker only while it still carries the given claim. */
   private async clearApplyInProgress(nonce?: string): Promise<void> {
-    if (nonce !== undefined) {
-      try {
-        const marker = await readJsonFile<{ nonce?: string }>(
-          this.applyInProgressPath(),
-        );
-        if (typeof marker.nonce === "string" && marker.nonce !== nonce) {
-          // A successor attempt owns the marker now; leave it standing.
-          return;
-        }
-      } catch {
-        // Missing or unreadable: nothing to protect.
+    await this.withApplyClaimLock(async () => {
+      if (nonce !== undefined) {
+        const marker = await this.readApplyInProgressMarker();
+        if (marker !== null && marker.nonce !== nonce) return;
       }
-    }
+      await this.removeApplyInProgressMarker(nonce);
+    });
+  }
+
+  private async removeApplyInProgressMarker(nonce?: string): Promise<void> {
+    await rm(this.applyInProgressPath(), { force: true });
     if (this.activeApplyClaim === nonce || nonce === undefined) {
       this.activeApplyClaim = null;
     }
-    await rm(this.applyInProgressPath(), { force: true });
+  }
+
+  private async clearApplyClaimForRecovery(nonce: string): Promise<void> {
+    try { await this.clearApplyInProgress(nonce); }
+    catch (error) {
+      this.status.log(`Could not release the offline apply claim; shutdown export will still be rearmed: ${error instanceof Error ? error.message : String(error)}`);
+    }
   }
 
   /**
@@ -2272,31 +2301,27 @@ export class SyncManager implements vscode.Disposable {
    * marker clear as usual; the TTL remains the backstop.
    */
   private async clearApplyInProgressUnlessForeign(): Promise<void> {
-    try {
-      const marker = await readJsonFile<{ pid?: number; nonce?: string }>(
-        this.applyInProgressPath(),
-      );
-      const pid = marker.pid;
+    await this.withApplyClaimLock(async () => {
+      const marker = await this.readApplyInProgressMarker();
+      const pid = marker?.pid;
       if (typeof pid === "number" && pid !== process.pid) {
         try {
           process.kill(pid, 0);
           return;
-        } catch {
-          // Owner gone; fall through to the clear.
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "ESRCH") return;
         }
       }
       if (
-        typeof marker.nonce === "string" &&
+        typeof marker?.nonce === "string" &&
         this.activeApplyClaim === marker.nonce
       ) {
         // This window's own LIVE claim - a stale result consumed during the
         // claim-holder's pre-quit sync must not strip it mid-preparation.
         return;
       }
-    } catch {
-      // Unreadable or missing marker clears unconditionally.
-    }
-    await this.clearApplyInProgress();
+      await this.removeApplyInProgressMarker();
+    });
   }
 
   async resolveConflicts(): Promise<void> {
@@ -4828,6 +4853,7 @@ export class SyncManager implements vscode.Disposable {
     // under sync.lock instead of silently reporting a placeholder device and
     // zero pending changes/conflicts.
     await this.ensureRepositoryInitializedForRead();
+    const offlineApply = await collectOfflineApplyDiagnostics(this.paths.extensionStorage, this.backgroundCoordinator.active);
     const repository = this.repository;
     const snapshot: DiagnosticSnapshot = {
       generatedAt: new Date().toISOString(),
@@ -4837,6 +4863,16 @@ export class SyncManager implements vscode.Disposable {
       deviceId: repository?.state.device.deviceId ?? null,
       pendingDatabaseChanges:
         repository?.state.pendingDatabaseChanges.length ?? 0,
+      pendingSummary: (repository?.state.pendingDatabaseChanges ?? []).reduce(
+        (counts, change) => {
+          if (isPermanentExclusionReason(change.blockedReason)) counts.excluded += 1;
+          else if (change.blockedReason === undefined) counts.ready += 1;
+          else counts.deferred += 1;
+          return counts;
+        },
+        { ready: 0, deferred: 0, excluded: 0 },
+      ),
+      offlineApply,
       // The counts alone were undebuggable: "3 deferred" with no way to learn
       // which resources, why, or which PC to update.
       pending: (repository?.state.pendingDatabaseChanges ?? []).map(
@@ -4933,6 +4969,10 @@ export class SyncManager implements vscode.Disposable {
     repository: SyncRepository,
     masterKey: Buffer,
   ): Promise<void> {
+    const repositoryId = this.configuration.repositoryId;
+    const repositoryPath = this.configuration.repositoryPath;
+    const preparationStillCurrent = () => this.masterKey !== null &&
+      this.workspaceMappingCommandIsCurrent(repository, repositoryId, repositoryPath);
     assertCompatibleForDatabaseWrite(this.compatibility);
     const backupRoot = join(this.paths.extensionStorage, BACKUP_DIRECTORY);
     const backups = (await listFilesRecursively(backupRoot)).filter((path) => {
@@ -5030,7 +5070,7 @@ export class SyncManager implements vscode.Disposable {
     if (confirmed !== "Import and Restart") {
       return;
     }
-    if (this.disposed || this.repository !== repository || this.masterKey === null) {
+    if (!preparationStillCurrent()) {
       // Same guard restartToApply has: the picker and the modal park for as
       // long as the user thinks, and a Disconnect or Setup re-run meanwhile
       // makes "quit every window and restore" the wrong thing to do - and
@@ -5040,14 +5080,21 @@ export class SyncManager implements vscode.Disposable {
       );
       return;
     }
-    if (await this.applyAlreadyInProgress()) {
+    const claim = await this.markApplyInProgress();
+    if (claim === null) {
       const message =
         "Another window already started an apply or restore; wait for Cursor to quit, then try again.";
       this.status.log(message);
       void vscode.window.showInformationMessage(message);
       return;
     }
-    const claim = await this.markApplyInProgress();
+    if (!preparationStillCurrent()) {
+      await this.clearApplyInProgress(claim);
+      this.status.log(
+        "Restore Backup was abandoned: the synchronization configuration changed while the apply claim was being acquired. Nothing was restored.",
+      );
+      return;
+    }
     try {
       await this.helper.restoreAndRestart(
         repository.root,
@@ -5056,8 +5103,8 @@ export class SyncManager implements vscode.Disposable {
         this.helperSyncOptions(),
         selected.restoreTarget,
         async () => {
-          await this.clearApplyInProgress(claim);
-          await this.startFinalizer();
+          try { await this.clearApplyClaimForRecovery(claim); }
+          finally { await this.startFinalizer(); }
         },
         () => {
           this.status.log(QUIT_STALLED_MESSAGE);
@@ -5071,10 +5118,9 @@ export class SyncManager implements vscode.Disposable {
         },
       );
     } catch (error) {
-      // Same as restartToApply: the restore flow cancelled the standing
-      // finalizer before launching, so a failed launch must re-arm it.
-      await this.clearApplyInProgress(claim);
-      await this.startFinalizer();
+      // Recovery cleanup must not prevent the shutdown exporter from being rearmed.
+      try { await this.clearApplyClaimForRecovery(claim); }
+      finally { await this.startFinalizer(); }
       throw error;
     }
   }
@@ -5410,12 +5456,19 @@ export class SyncManager implements vscode.Disposable {
         // A failed final cycle already reported its own diagnostic. Teardown
         // must still release every in-process resource below.
       } finally {
-        await this.replaceAdapters([]);
-        this.warnings.clear();
-        this.historyPreviewRegistration.dispose();
-        this.helper.dispose();
-        this.masterKey?.fill(0);
-        this.masterKey = null;
+        try {
+          // Retry and mapping callbacks can replace the finalizer outside
+          // the coordinator and cycle queues. Keep the host alive through
+          // their cancel/wait/spawn handoff so shutdown retains an exporter.
+          await this.finalizerStartInFlight;
+        } finally {
+          await this.replaceAdapters([]);
+          this.warnings.clear();
+          this.historyPreviewRegistration.dispose();
+          this.helper.dispose();
+          this.masterKey?.fill(0);
+          this.masterKey = null;
+        }
       }
     })();
     return this.shutdownPromise;
@@ -6915,7 +6968,7 @@ export class SyncManager implements vscode.Disposable {
         const sourceWorkspaceId = tip?.metadata?.workspaceId;
         if (
           tip === undefined ||
-          tip.operation === "delete" ||
+          (tip.operation === "delete" && kind !== "workspace-storage") ||
           this.resourceApplyBlockReason(tip) !== null ||
           typeof sourceWorkspaceId !== "string"
         ) {
@@ -6970,7 +7023,7 @@ export class SyncManager implements vscode.Disposable {
         pending.eventHash,
         pending.changeIndex,
       );
-      if (tip === undefined || tip.operation === "delete") {
+      if (tip === undefined || (tip.operation === "delete" && pending.kind !== "workspace-storage")) {
         continue;
       }
       const configuredBlock = this.resourceApplyBlockReason(tip);
@@ -7005,12 +7058,15 @@ export class SyncManager implements vscode.Disposable {
         workspaceMappings,
       );
       if (resolved !== null) {
+        const targetWorkspace = localWorkspaceById.get(resolved);
+        const targetExcluded = pending.kind === "workspace-storage" &&
+          isIgnoredWorkspaceUri(targetWorkspace?.uri ?? null, this.ignoredWorkspaceMatcher());
         const storedTarget = workspaceMappings[sourceWorkspaceId];
         const mappingChanged =
           storedTarget === undefined
             ? resolved !== sourceWorkspaceId
             : storedTarget !== resolved;
-        if (mappingChanged) {
+        if (mappingChanged && tip.operation !== "delete") {
           await this.configuration.setWorkspaceMapping(
             sourceWorkspaceId,
             resolved,
@@ -7018,12 +7074,24 @@ export class SyncManager implements vscode.Disposable {
           workspaceMappings[sourceWorkspaceId] = resolved;
           automaticMappings += 1;
         }
+        if (pending.kind === "chat") {
+          const previous = pending.blockedReason;
+          clearWorkspaceMappingOwnedBlock(pending, tip);
+          mappingStateChanged ||= pending.blockedReason !== previous;
+          continue;
+        }
         mappingStateChanged =
           this.updateWorkspaceMappingBlocks(
             repository,
             sourceWorkspaceId,
-            null,
+            targetExcluded ? TARGET_WORKSPACE_EXCLUSION_BLOCK_REASON : null,
           ) || mappingStateChanged;
+        continue;
+      }
+      if (tip.operation === "delete") {
+        const previous = pending.blockedReason;
+        clearWorkspaceMappingOwnedBlock(pending, tip);
+        mappingStateChanged ||= pending.blockedReason !== previous;
         continue;
       }
       if (pending.kind === "workspace-storage" && typeof sourceWorkspaceUri !== "string") {
@@ -7112,6 +7180,12 @@ export class SyncManager implements vscode.Disposable {
         clearWorkspaceMappingOwnedBlock(pending, tip);
         changed ||= pending.blockedReason !== previous;
       } else if (pending.kind === "workspace-storage") {
+        if (reason === TARGET_WORKSPACE_EXCLUSION_BLOCK_REASON && pending.blockedReason !== undefined &&
+            !pending.blockedReason.startsWith(WORKSPACE_MAPPING_BLOCK_PREFIX) &&
+            pending.blockedReason !== FOLDERLESS_WORKSPACE_BLOCK_REASON &&
+            pending.blockedReason !== TARGET_WORKSPACE_EXCLUSION_BLOCK_REASON) {
+          continue;
+        }
         // Only workspaceStorage is held back for a missing mapping. A chat is
         // written under the workspace ID it came with, so declining to map a
         // workspace must not also withhold the conversations from it.
@@ -7707,11 +7781,21 @@ export class SyncManager implements vscode.Disposable {
         this.repository === null ||
         this.masterKey === null ||
         !retryGuard() ||
-        !this.compatibility.compatible ||
-        !(await pathExists(this.paths.helperScript))
+        !this.compatibility.compatible
       ) {
         // Disable cancels finalizers; an in-flight arm resolving after it
         // must not quietly re-install an exporter the user just turned off.
+        return;
+      }
+      if (
+        !(await pathExists(this.paths.helperScript)) ||
+        this.disposed ||
+        !this.configuration.enabled ||
+        this.repository === null ||
+        this.masterKey === null ||
+        !retryGuard() ||
+        !this.compatibility.compatible
+      ) {
         return;
       }
       // A copy, and the repository captured: a Setup re-run during the arm's
@@ -10991,7 +11075,7 @@ function validFileTime(value: unknown): value is number {
 }
 
 /**
- * The two reasons owned by {@link SyncManager.ensureWorkspaceMappings} rather
+ * The reasons owned by {@link SyncManager.ensureWorkspaceMappings} rather
  * than by `resourceApplyBlockReason`.
  *
  * Whether an incoming workspaceStorage change has a local counterpart is an
@@ -11014,6 +11098,7 @@ export const WORKSPACE_MAPPING_BLOCK_REASON =
   'To map it deliberately, open "Cursor Setting Sync: Manage" → "Repository & Devices…" → "Map Pending Workspaces…".';
 
 const FOLDERLESS_WORKSPACE_BLOCK_REASON = PERMANENT_EXCLUSION_REASONS[3];
+const TARGET_WORKSPACE_EXCLUSION_BLOCK_REASON = PERMANENT_EXCLUSION_REASONS[4];
 
 /**
  * Clears only the block owned by workspace mapping.
@@ -11033,6 +11118,7 @@ function clearWorkspaceMappingOwnedBlock(
     current !== undefined &&
     !current.startsWith(WORKSPACE_MAPPING_BLOCK_PREFIX) &&
     current !== FOLDERLESS_WORKSPACE_BLOCK_REASON &&
+    current !== TARGET_WORKSPACE_EXCLUSION_BLOCK_REASON &&
     current !== INCOMPLETE_CHAT_CONTINUATION_BLOCK_REASON
   ) {
     // Apply failures, live-payload failures and other owners survive a mapping
@@ -11079,7 +11165,8 @@ function isWorkspaceMappingBlockReason(reason: string | undefined): boolean {
     reason.startsWith(WORKSPACE_MAPPING_BLOCK_PREFIX) ||
     reason.startsWith(APPLY_FAILURE_BLOCK_PREFIX) ||
     reason.startsWith(LIVE_APPLY_PAYLOAD_BLOCK_PREFIX) ||
-    reason === FOLDERLESS_WORKSPACE_BLOCK_REASON
+    reason === FOLDERLESS_WORKSPACE_BLOCK_REASON ||
+    reason === TARGET_WORKSPACE_EXCLUSION_BLOCK_REASON
   );
 }
 

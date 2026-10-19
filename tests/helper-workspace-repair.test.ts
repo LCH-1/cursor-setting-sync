@@ -1,4 +1,4 @@
-import { execFile, execFileSync } from "node:child_process";
+import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
@@ -12,7 +12,7 @@ vi.mock("vscode", () => ({ window: {}, extensions: { all: [] } }));
 import { captureWorkspaceDatabaseSnapshot, parseWorkspaceDatabaseSnapshot, serializeWorkspaceDatabaseSnapshot } from "../src/helper/workspaceDatabaseMerge";
 import type { HelperRequest, HelperResult } from "../src/helper/types";
 import { MONITORED_CURSOR_MESSAGES } from "../src/monitor/cursorSchema";
-import { parseCursorProcessIds } from "../src/platform/compatibility";
+import { cursorIsRunning } from "./support/cursorProcesses";
 import { readJsonFile, writeJsonAtomic } from "../src/platform/files";
 import type { CursorPaths } from "../src/platform/paths";
 import { sha256 } from "../src/protocol/canonical";
@@ -29,17 +29,6 @@ const EDITOR_KEY = "memento/workbench.parts.editor";
 const PLACEHOLDER_KEY = "zemento/workbench.parts.editor";
 const COMPOSER_ID = "11111111-2222-4333-8444-555555555555";
 const temporaryRoots: string[] = [];
-
-function cursorIsRunning(): boolean {
-  try {
-    const listing = process.platform === "win32"
-      ? execFileSync("tasklist", ["/FI", "IMAGENAME eq Cursor.exe", "/FO", "CSV", "/NH"]).toString()
-      : execFileSync("ps", ["-axo", "pid=,comm="]).toString();
-    return parseCursorProcessIds(listing, process.platform).length > 0;
-  } catch {
-    return true;
-  }
-}
 
 const cursorRunning = cursorIsRunning();
 const releaseRun = process.env.CI === "true" || process.env.REQUIRE_SQLITE_BACKUP === "1";

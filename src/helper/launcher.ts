@@ -1,5 +1,5 @@
 import { spawn, type ChildProcess, type SpawnOptions } from "node:child_process";
-import { open, readFile } from "node:fs/promises";
+import { open } from "node:fs/promises";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { rm } from "node:fs/promises";
@@ -12,33 +12,25 @@ import {
 import type { CompatibilityReport } from "../types";
 import { cursorExecutableForRestart } from "../platform/compatibility";
 import type { CursorPaths } from "../platform/paths";
-import { pathExists, writeFileAtomic, writeJsonAtomic } from "../platform/files";
-import { acquireFileLock } from "../platform/lock";
+import { pathExists, readFileWithinRoot, writeJsonAtomic } from "../platform/files";
 import type { DatabaseContract } from "./database";
 import type { HelperChange, HelperRequest } from "./types";
 import { prepareHelperRuntime } from "./runtime";
+import { finalizerHandoffAckName, finalizerHandoffKeyProof, readFinalizerLock, writeFinalizerCancelMarker } from "./finalizerHandoff";
 
 export type HelperSyncOptions = HelperRequest["syncOptions"];
 
 /**
  * How a request to install this window's shutdown finalizer ended.
  *
- * - `armed`: the previous finalizer exited and this window's replacement holds
- *   the lock.
- * - `adopted`: another window installed a finalizer AFTER this window asked the
- *   old one to stand down. That one never reads this window's cancel marker as
- *   addressed to it (the marker predates it), so waiting out the 30 seconds and
- *   failing was guaranteed - and pointless, because a live finalizer with
- *   current state already covers the shutdown export. Seven windows restoring
- *   at once made this the COMMON activation path, and the guaranteed failure
- *   took the whole activation down with it.
- * - `stalled`: the standing finalizer neither exited nor qualified for
- *   adoption within the wait - typically one mid-export from the previous
- *   quit, which only polls its cancel marker while waiting for Cursor to
- *   exit. It finishes and releases on its own; the caller retries later
- *   instead of dying.
+ * - `armed`: the child acknowledged ownership and still holds that exact lock.
+ * - `adopted`: this handoff was superseded and a fresh other holder survived
+ *   the confirmation window.
+ * - `completed`: this child already finished its shutdown export successfully.
+ * - `stalled`: the host's observation window ended; the independent child can
+ *   still finish its handoff after this host exits.
  */
-export type FinalizerReplaceOutcome = "armed" | "adopted" | "stalled";
+export type FinalizerReplaceOutcome = "armed" | "adopted" | "completed" | "stalled";
 
 /**
  * The apply helper waits up to 180 seconds for every Cursor process to exit.
@@ -48,7 +40,6 @@ export type FinalizerReplaceOutcome = "armed" | "adopted" | "stalled";
 export const QUIT_VETO_CHECK_DELAY_MS = CURSOR_EXIT_WAIT_MS + 30_000;
 
 export class HelperLauncher {
-  private finalizer: ChildProcess | null = null;
   private quitVetoTimer: NodeJS.Timeout | null = null;
   private quitStartedTimer: NodeJS.Timeout | null = null;
   private readonly cancelFinalizersPath: string;
@@ -79,7 +70,7 @@ export class HelperLauncher {
       workspaceMappings,
       syncOptions,
     );
-    this.finalizer = await this.launch(request, masterKey);
+    await this.launch(request, masterKey);
   }
 
   async restartFinalizer(
@@ -88,18 +79,11 @@ export class HelperLauncher {
     workspaceMappings: Record<string, string>,
     syncOptions: HelperSyncOptions,
   ): Promise<FinalizerReplaceOutcome> {
-    const cancelledAt = await this.cancelFinalizers();
-    const wait = await this.waitForFinalizersToExit(cancelledAt);
-    if (wait !== "free") {
-      return wait;
-    }
-    await this.startFinalizer(
-      repositoryRoot,
-      masterKey,
-      workspaceMappings,
-      syncOptions,
-    );
-    return "armed";
+    const request = this.createRequest("final-export", repositoryRoot, false, [], workspaceMappings, syncOptions);
+    request.finalizerHandoff = { version: 1, nonce: randomUUID(), keyProof: "" };
+    request.finalizerHandoff.keyProof = finalizerHandoffKeyProof(request, masterKey);
+    const child = await this.launch(request, masterKey);
+    return this.waitForFinalizerHandoff(request, child);
   }
 
   /** Returns the marker timestamp, for comparing against a later holder. */
@@ -117,22 +101,14 @@ export class HelperLauncher {
    * NaN and never stand down.
    */
   private async writeCancelMarker(kind: "restart" | "quit"): Promise<number> {
-    const stamp = new Date().toISOString();
     // The sidecar names the marker it belongs to (its exact stamp): a crash
     // between the two writes strands a sidecar describing a marker that never
     // landed, and an unbound sidecar would then veto a LATER writer's
     // legitimate cancel forever. Readers ignore a sidecar whose stamp does
     // not match the marker's first line.
-    await writeJsonAtomic(`${this.cancelFinalizersPath}-owner`, {
-      pid: process.pid,
-      kind,
-      stamp,
-    });
-    await writeFileAtomic(
-      this.cancelFinalizersPath,
-      Buffer.from(stamp, "utf8"),
-    );
-    return Date.parse(stamp);
+    const stamp = await writeFinalizerCancelMarker(this.paths.extensionStorage, kind);
+    if (stamp === null) throw new Error("The finalizer cancellation was not written.");
+    return stamp;
   }
 
   async applyAndRestart(
@@ -144,7 +120,6 @@ export class HelperLauncher {
     onQuitVetoed: () => Promise<void> = async () => {},
     onQuitStalled: () => void = () => {},
   ): Promise<void> {
-    await this.writeCancelMarker("quit");
     const request = this.createRequest(
       "apply-and-restart",
       repositoryRoot,
@@ -154,6 +129,7 @@ export class HelperLauncher {
       syncOptions,
     );
     await this.launch(request, masterKey);
+    await this.writeCancelMarker("quit");
     await saveNamedEditors();
     // Armed before the quit, not after. `workbench.action.quit` is awaited, and
     // a quit whose promise never settles left both timers unarmed - so the
@@ -173,7 +149,6 @@ export class HelperLauncher {
     onQuitVetoed: () => Promise<void> = async () => {},
     onQuitStalled: () => void = () => {},
   ): Promise<void> {
-    await this.writeCancelMarker("quit");
     const request = this.createRequest(
       "restore-backup",
       repositoryRoot,
@@ -188,6 +163,7 @@ export class HelperLauncher {
       request.restoreContract = restoreTarget.contract;
     }
     await this.launch(request, masterKey);
+    await this.writeCancelMarker("quit");
     await saveNamedEditors();
     // Both timers armed before the quit for the same reason as in
     // `applyAndRestart`: a quit whose promise never settles left the stall
@@ -369,51 +345,37 @@ export class HelperLauncher {
     });
   }
 
-  private async waitForFinalizersToExit(
-    cancelledAt: number,
-  ): Promise<"free" | FinalizerReplaceOutcome> {
-    const lockPath = join(this.paths.extensionStorage, "shutdown-finalizer.lock");
+  private async waitForFinalizerHandoff(
+    request: HelperRequest,
+    child: ChildProcess,
+  ): Promise<FinalizerReplaceOutcome> {
     const startedAt = Date.now();
-    // A crashed finalizer's lock needs no handling here: its pid is dead, so
-    // isLockStale reads it as stale immediately (no TTL wait) and the acquire
-    // below breaks it through the atomic rename-verify takeover. An explicit
-    // rm() was tried and is strictly worse - between reading the holder and
-    // removing the file, a successor can create a LIVE lock at the same path.
     let candidate: { pid: number; createdAt: number; seenAt: number } | null =
       null;
     while (Date.now() - startedAt < this.replaceWaitMs) {
-      // A booting child may not have written its lock yet. Keep its cancel
-      // marker until it exits so replacement cannot erase the handoff early.
-      if (this.finalizer !== null) {
-        if (this.finalizer.exitCode === null && this.finalizer.signalCode === null) {
-          await delay(100);
-          continue;
-        }
-        this.finalizer = null;
+      const ack = await readHelperRecord(this.paths.extensionStorage, finalizerHandoffAckName(request.requestId));
+      const holder = await readFinalizerLock(this.paths.extensionStorage);
+      if (holder !== null && ack?.version === 1 && ack.requestId === request.requestId && ack.nonce === request.finalizerHandoff?.nonce &&
+          ack.pid === child.pid && holder?.pid === child.pid && ack.lockCreatedAt === holder.createdAt &&
+          child.exitCode === null && child.signalCode === null && processAlive(holder.pid)) return "armed";
+      const result = await readHelperRecord(this.paths.extensionStorage, `helper-result-${request.requestId}.json`);
+      if (result?.requestId === request.requestId && result.mode === "final-export" &&
+          result.success === true && result.interrupted !== true && result.error === null &&
+          Array.isArray(result.skipped) && typeof result.completedAt === "string" &&
+          Number.isFinite(Date.parse(result.completedAt)) && Date.parse(result.completedAt) >= Date.parse(request.createdAt)) {
+        if (!result.skipped.includes("Final export was superseded.") &&
+            !result.skipped.includes("Another shutdown finalizer is already active.")) return "completed";
       }
-      const lock = await acquireFileLock(lockPath);
-      if (lock !== null) {
-        await lock.release();
-        return "free";
-      }
-      const holder = await readFinalizerLockHolder(lockPath);
       if (
+        result?.success === true && Array.isArray(result.skipped) && result.skipped.includes("Final export was superseded.") &&
         holder !== null &&
         processAlive(holder.pid) &&
-        holder.createdAt > cancelledAt
+        Date.parse(holder.createdAt) >= Date.parse(request.createdAt)
       ) {
-        // A lock stamped after this window's cancel marker is not proof the
-        // holder will stay: the marker is compared against the REQUEST's
-        // createdAt (stamped before spawn), so a finalizer whose boot spanned
-        // the marker write acquires the lock and then cancels itself
-        // milliseconds later. Adopting it would leave the session with no
-        // finalizer at all while every window logs success. A holder is only
-        // adopted once the SAME lock has survived a full second - a doomed
-        // one releases within tens of milliseconds of acquiring.
         if (
           candidate !== null &&
           candidate.pid === holder.pid &&
-          candidate.createdAt === holder.createdAt
+          candidate.createdAt === Date.parse(holder.createdAt)
         ) {
           if (Date.now() - candidate.seenAt >= ADOPTION_CONFIRM_MS) {
             return "adopted";
@@ -421,12 +383,15 @@ export class HelperLauncher {
         } else {
           candidate = {
             pid: holder.pid,
-            createdAt: holder.createdAt,
+            createdAt: Date.parse(holder.createdAt),
             seenAt: Date.now(),
           };
         }
       } else {
         candidate = null;
+      }
+      if (child.exitCode !== null || child.signalCode !== null) {
+        if (result?.success !== true) throw new Error("The replacement shutdown finalizer exited before confirming lock ownership.");
       }
       await delay(100);
     }
@@ -441,20 +406,10 @@ const ADOPTION_CONFIRM_MS = 1_000;
  * including the milliseconds mid-creation, which must read as "someone is
  * there", not as breakable.
  */
-async function readFinalizerLockHolder(
-  lockPath: string,
-): Promise<{ pid: number; createdAt: number } | null> {
+async function readHelperRecord(storageRoot: string, name: string): Promise<Record<string, unknown> | null> {
   try {
-    const parsed = JSON.parse(await readFile(lockPath, "utf8")) as {
-      pid?: unknown;
-      createdAt?: unknown;
-    };
-    const createdAt =
-      typeof parsed.createdAt === "string" ? Date.parse(parsed.createdAt) : NaN;
-    if (typeof parsed.pid !== "number" || !Number.isFinite(createdAt)) {
-      return null;
-    }
-    return { pid: parsed.pid, createdAt };
+    const parsed: unknown = JSON.parse((await readFileWithinRoot(storageRoot, name, 1024 * 1024)).toString("utf8"));
+    return parsed !== null && typeof parsed === "object" && !Array.isArray(parsed) ? parsed as Record<string, unknown> : null;
   } catch {
     return null;
   }

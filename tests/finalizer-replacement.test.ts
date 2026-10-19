@@ -3,6 +3,7 @@ import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { build } from "esbuild";
 
 vi.mock("vscode", () => ({
   commands: { executeCommand: () => Promise.resolve() },
@@ -15,6 +16,7 @@ vi.mock("vscode", () => ({
 }));
 
 import { HelperLauncher } from "../src/helper/launcher";
+import { writeFinalizerCancelMarker } from "../src/helper/finalizerHandoff";
 import type { CompatibilityReport } from "../src/types";
 import type { CursorPaths } from "../src/platform/paths";
 import type { HelperSyncOptions } from "../src/helper/launcher";
@@ -24,11 +26,20 @@ const children: ChildProcess[] = [];
 
 afterEach(async () => {
   vi.useRealTimers();
+  await Promise.all(temporaryRoots.map(async root => {
+    await writeFinalizerCancelMarker(root, "quit");
+    await writeFile(join(root, "release-new"), "");
+    await writeFile(join(root, "finish-export"), "");
+  }));
   await Promise.all(children.splice(0).map(async (child) => {
     if (child.exitCode === null && child.signalCode === null) {
       const exited = new Promise<void>((resolve) => child.once("exit", () => resolve()));
-      child.kill();
-      await exited;
+      let timeout: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await Promise.race([exited, new Promise<never>((_resolve, reject) => {
+          timeout = setTimeout(() => reject(new Error("Synthetic helper did not exit cooperatively")), 5_000);
+        })]);
+      } finally { clearTimeout(timeout); }
     }
   }));
   await Promise.all(
@@ -49,13 +60,30 @@ const syncOptions: HelperSyncOptions = {
 async function createLauncher(
   replaceWaitMs = 30_000,
   helperSource?: string,
-): Promise<{ launcher: HelperLauncher; root: string }> {
+): Promise<{ launcher: HelperLauncher; root: string; create(failAt?: "spawn" | "key-pipe"): HelperLauncher }> {
   const root = await mkdtemp(join(tmpdir(), "cursor-finalizer-replace-"));
   temporaryRoots.push(root);
   const helperScript = join(root, "helper-stub.cjs");
+  const protocol = join(root, "handoff.cjs");
+  await build({ entryPoints: [join(__dirname, "..", "src", "helper", "finalizerHandoff.ts")],
+    bundle: true, platform: "node", format: "cjs", outfile: protocol, logLevel: "silent" });
   await writeFile(
     helperScript,
-    helperSource ?? "process.stdin.on('data', () => {});\nprocess.stdin.on('end', () => process.exit(0));\n",
+    `const request=JSON.parse(require('node:fs').readFileSync(process.argv[2],'utf8'));
+if(request.finalizerHandoff){
+ const fs=require('node:fs');const path=require('node:path');const protocol=require(${JSON.stringify(protocol)});
+ const chunks=[];process.stdin.on('data',chunk=>chunks.push(chunk));
+ process.stdin.on('end',async()=>{let lock=null;let success=true;let error=null;let skipped=[];
+  try{protocol.validateFinalizerHandoff(request,Buffer.from(Buffer.concat(chunks).toString().trim(),'base64'));
+   lock=await protocol.acquireHandoffFinalizerLock(request,()=>protocol.isFinalizerCancelled(request));
+   if(lock===null)skipped=['Final export was superseded.'];
+   else while(!fs.existsSync(path.join(request.storageRoot,'release-new'))&&!await protocol.isFinalizerCancelled(request))await new Promise(r=>setTimeout(r,20));
+  }catch(e){success=false;error=e.message;}finally{await lock?.release();}
+  fs.writeFileSync(path.join(request.storageRoot,'helper-result-'+request.requestId+'.json'),JSON.stringify({requestId:request.requestId,mode:request.mode,success,error,skipped,applied:[],completedAt:new Date().toISOString()}));
+ });
+}else{
+${helperSource ?? "process.stdin.on('data', () => {});\nprocess.stdin.on('end', () => process.exit(0));\n"}
+}`,
     "utf8",
   );
   const paths = { extensionStorage: root, helperScript } as unknown as CursorPaths;
@@ -64,14 +92,16 @@ async function createLauncher(
     vscodeVersion: "1.125.0",
     extensionVersion: "0.0.32",
   } as unknown as CompatibilityReport;
-  return {
-    launcher: new HelperLauncher(paths, compatibility, replaceWaitMs, (command, args, options) => {
+  const create = (failAt?: "spawn" | "key-pipe") => new HelperLauncher(paths, compatibility, replaceWaitMs, (command, args, options) => {
+      if (failAt === "spawn") throw new Error("Synthetic successor spawn failure");
       const child = spawn(command, args, options);
       children.push(child);
+      if (failAt === "key-pipe" && child.stdin !== null) {
+        vi.spyOn(child.stdin, "end").mockImplementation(() => { throw new Error("Synthetic successor key-pipe failure"); });
+      }
       return child;
-    }),
-    root,
-  };
+    });
+  return { launcher: create(), root, create };
 }
 
 function lockFile(root: string): string {
@@ -105,6 +135,67 @@ async function deadPid(): Promise<number> {
 }
 
 describe("replacing the shutdown finalizer", () => {
+  it.each(["spawn", "key-pipe"] as const)("preserves the standing exporter when its successor fails at %s", async failAt => {
+    const fixture = await createLauncher();
+    const { root } = fixture;
+    const launcher = fixture.create(failAt);
+    await writeLock(root, process.pid, new Date().toISOString());
+    await writeFinalizerCancelMarker(root, "restart");
+    const lock = await readFile(lockFile(root));
+    const marker = await readFile(join(root, "cancel-finalizers"));
+    const owner = await readFile(join(root, "cancel-finalizers-owner"));
+    await expect(launcher.restartFinalizer("C:/nonexistent-repository", Buffer.alloc(32, 1), {}, syncOptions)).rejects.toThrow(`Synthetic successor ${failAt} failure`);
+    expect(await readFile(lockFile(root))).toEqual(lock);
+    expect(await readFile(join(root, "cancel-finalizers"))).toEqual(marker);
+    expect(await readFile(join(root, "cancel-finalizers-owner"))).toEqual(owner);
+    await rm(lockFile(root));
+    launcher.dispose();
+  });
+
+  it("lets the newer fully keyed child own the single lock when two replacements overlap", async () => {
+    const fixture = await createLauncher(5_000);
+    const { launcher, root } = fixture;
+    const newer = fixture.create();
+    await writeLock(root, process.pid, new Date(Date.now() - 60_000).toISOString());
+    const first = launcher.restartFinalizer("C:/nonexistent-repository", Buffer.alloc(32, 1), {}, syncOptions);
+    await vi.waitFor(async () => expect(JSON.parse(await readFile(join(root, "cancel-finalizers-owner"), "utf8"))).toMatchObject({ pid: children[0]!.pid }));
+    await new Promise(resolve => setTimeout(resolve, 20));
+    const second = newer.restartFinalizer("C:/nonexistent-repository", Buffer.alloc(32, 1), {}, syncOptions);
+    await vi.waitFor(async () => expect(JSON.parse(await readFile(join(root, "cancel-finalizers-owner"), "utf8"))).toMatchObject({ pid: children[1]!.pid }));
+    await rm(lockFile(root));
+    expect(await Promise.all([first, second])).toEqual(["adopted", "armed"]);
+    expect(JSON.parse(await readFile(lockFile(root), "utf8"))).toMatchObject({ pid: children[1]!.pid });
+    expect(children[0]!.exitCode).toBe(0);
+    expect(children[1]!.exitCode).toBeNull();
+    launcher.dispose();
+    newer.dispose();
+  });
+
+  it("does not replace a newer quit with its own restart while waiting for an old writer", async () => {
+    const { launcher, root } = await createLauncher(700);
+    await writeLock(root, process.pid, new Date(Date.now() - 60_000).toISOString());
+    const oldLock = await readFile(lockFile(root));
+    const replacement = launcher.restartFinalizer("C:/nonexistent-repository", Buffer.alloc(32, 1), {}, syncOptions);
+    await vi.waitFor(async () => expect(JSON.parse(await readFile(join(root, "cancel-finalizers-owner"), "utf8"))).toMatchObject({ pid: children[0]!.pid }));
+    await writeFinalizerCancelMarker(root, "quit");
+    const marker = await readFile(join(root, "cancel-finalizers"));
+    expect(await replacement).toBe("stalled");
+    expect(await readFile(lockFile(root))).toEqual(oldLock);
+    expect(await readFile(join(root, "cancel-finalizers"))).toEqual(marker);
+    expect(JSON.parse(await readFile(join(root, "cancel-finalizers-owner"), "utf8"))).toMatchObject({ pid: process.pid, kind: "quit" });
+    await vi.waitFor(() => expect(children[0]!.exitCode).toBe(0));
+    await rm(lockFile(root));
+    launcher.dispose();
+  });
+
+  it("reports a completed export without claiming a lock that has already been released", async () => {
+    const { launcher, root } = await createLauncher();
+    await writeFile(join(root, "release-new"), "");
+    expect(await launcher.restartFinalizer("C:/nonexistent-repository", Buffer.alloc(32, 1), {}, syncOptions)).toBe("completed");
+    expect(await readdir(root)).not.toContain("shutdown-finalizer.lock");
+    launcher.dispose();
+  });
+
   it.each([false, true])("lets an owned booting finalizer clean up before replacement (empty lock: %s)", async (emptyLock) => {
     const { launcher, root } = await createLauncher(3_000, `
       const fs = require("node:fs");
@@ -120,7 +211,7 @@ describe("replacing the shutdown finalizer", () => {
           if (!fs.existsSync(path.join(root, "cancel-finalizers"))) return;
           clearInterval(timer);
           setTimeout(() => {
-            fs.rmSync(lock, { force: true });
+            if (${emptyLock}) fs.rmSync(lock, { force: true });
             fs.writeFileSync(path.join(root, "completed"), "cancelled");
             fs.rmSync(requestPath);
           }, 350);
@@ -133,15 +224,15 @@ describe("replacing the shutdown finalizer", () => {
 
     const outcome = await launcher.restartFinalizer("C:/nonexistent-repository", Buffer.alloc(32, 1), {}, syncOptions);
 
-    expect(original.exitCode).toBe(0);
+    await vi.waitFor(() => expect(original.exitCode).toBe(0));
     expect(await readFile(join(root, "completed"), "utf8")).toBe("cancelled");
     expect(outcome).toBe("armed");
     expect(await requestFiles(root)).toHaveLength(1);
     launcher.dispose();
   });
 
-  it("adopts a finalizer another window installed after this window's cancel", async () => {
-    const { launcher, root } = await createLauncher();
+  it("does not claim adoption from a newer lock without an acknowledged replacement", async () => {
+    const { launcher, root } = await createLauncher(400);
     // createdAt in the near future is unambiguously later than the cancel
     // marker this call writes - the seven-windows-restoring race, condensed.
     await writeLock(root, process.pid, new Date(Date.now() + 5_000).toISOString());
@@ -153,9 +244,9 @@ describe("replacing the shutdown finalizer", () => {
       syncOptions,
     );
 
-    expect(outcome).toBe("adopted");
-    // Adoption spawns nothing: the other window's finalizer is the finalizer.
-    expect(await requestFiles(root)).toEqual([]);
+    expect(outcome).toBe("stalled");
+    expect(await requestFiles(root)).toHaveLength(1);
+    await rm(lockFile(root));
     launcher.dispose();
   });
 
@@ -184,7 +275,7 @@ describe("replacing the shutdown finalizer", () => {
     expect(original.exitCode).toBeNull();
     expect(original.signalCode).toBeNull();
     expect(original.killed).toBe(false);
-    expect(await requestFiles(root)).toHaveLength(1);
+    expect(await requestFiles(root)).toHaveLength(2);
     await writeFile(join(root, "finish-export"), "");
     await vi.waitFor(() => expect(original.exitCode).toBe(0));
     expect(await readFile(join(root, "completed"), "utf8")).toBe("exported");
@@ -253,7 +344,7 @@ describe("replacing the shutdown finalizer", () => {
     const owner = JSON.parse(
       await readFile(join(root, "cancel-finalizers-owner"), "utf8"),
     ) as { pid?: number; kind?: string };
-    expect(owner.pid).toBe(process.pid);
+    expect(owner.pid).toBe(children.at(-1)!.pid);
     expect(owner.kind).toBe("restart");
     launcher.dispose();
   });
@@ -272,12 +363,13 @@ describe("replacing the shutdown finalizer", () => {
     );
 
     expect(outcome).toBe("stalled");
-    expect(await requestFiles(root)).toEqual([]);
+    expect(await requestFiles(root)).toHaveLength(1);
     // The standing lock is untouched: the holder is alive and will release it.
     const holder = JSON.parse(await readFile(lockFile(root), "utf8")) as {
       pid?: number;
     };
     expect(holder.pid).toBe(process.pid);
+    await rm(lockFile(root));
     launcher.dispose();
   });
 });

@@ -98,6 +98,7 @@ interface MergeOperation {
   descriptor: TableDescriptor;
   key: string;
   row?: WorkspaceDatabaseRow;
+  changedColumns?: string[];
 }
 
 interface MergePlan {
@@ -581,6 +582,17 @@ export async function applyWorkspaceDatabaseSnapshot(
       preflightSchemas,
       includeComposerHeaders,
     );
+    const preflightPlan = planDatabaseMerge(
+      incoming,
+      base,
+      preflight.snapshot,
+      options.targetWorkspaceId,
+      preflightSchemas,
+    );
+    if (preflightPlan.conflicts.length > 0) {
+      throw new WorkspaceDatabaseMergeConflictError(preflightPlan.conflicts);
+    }
+    assertNoMutatingForeignKeyActions(preflightDatabase, preflightPlan.operations);
     preflightDatabase.exec("COMMIT");
     preflightTransactionOpen = false;
   } catch (error) {
@@ -594,16 +606,6 @@ export async function applyWorkspaceDatabaseSnapshot(
     throw error;
   } finally {
     preflightDatabase.close();
-  }
-  const preflightPlan = planDatabaseMerge(
-    incoming,
-    base,
-    preflight.snapshot,
-    options.targetWorkspaceId,
-    preflightSchemas,
-  );
-  if (preflightPlan.conflicts.length > 0) {
-    throw new WorkspaceDatabaseMergeConflictError(preflightPlan.conflicts);
   }
   const preflightHash = workspaceDatabaseSnapshotHash(preflight.snapshot, limits);
 
@@ -682,6 +684,7 @@ export async function applyWorkspaceDatabaseSnapshot(
     if (plan.conflicts.length > 0) {
       throw new WorkspaceDatabaseMergeConflictError(plan.conflicts);
     }
+    assertNoMutatingForeignKeyActions(database, plan.operations);
     executeOperations(database, plan.operations, transactionSchemas);
     assertForeignKeys(database);
     assertCheck(database, "integrity_check");
@@ -744,7 +747,7 @@ function captureFromOpenDatabase(
   const knownNames = new Set<string>(TABLE_DESCRIPTORS.map((item) => item.name));
   const actualNames = database
     .prepare(
-      "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+      "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT GLOB 'sqlite_*' ORDER BY name",
     )
     .all()
     .map((row) => String(row.name));
@@ -1500,6 +1503,7 @@ function planDatabaseMerge(
         } else {
           operations.push({
             kind: "update", descriptor: writeDescriptor, key, row: incomingRow,
+            changedColumns: writeColumns.filter((_, index) => !portableValuesEqual(targetRow.values[index]!, incomingRow.values[index])),
           });
         }
         continue;
@@ -1526,6 +1530,7 @@ function planDatabaseMerge(
       } else if (rowsEqual(targetRow, baseRow)) {
         operations.push({
           kind: "update", descriptor: writeDescriptor, key, row: incomingRow,
+          changedColumns: writeColumns.filter((_, index) => !portableValuesEqual(targetRow.values[index]!, incomingRow.values[index])),
         });
       } else {
         conflicts.push(conflict(descriptor, key, "concurrent-update"));
@@ -1559,6 +1564,55 @@ function planDatabaseMerge(
   return { operations, unchanged, conflicts };
 }
 
+function assertNoMutatingForeignKeyActions(
+  database: DatabaseSync,
+  operations: readonly MergeOperation[],
+): void {
+  const deletingTables = new Set<string>();
+  const updatedColumns = new Map<string, Set<string>>();
+  for (const operation of operations) {
+    const table = operation.descriptor.name.toLowerCase();
+    if (operation.kind === "delete") deletingTables.add(table);
+    if (operation.kind === "update") {
+      const columns = updatedColumns.get(table) ?? new Set<string>();
+      for (const column of operation.changedColumns ?? operation.descriptor.valueColumns) columns.add(column.toLowerCase());
+      updatedColumns.set(table, columns);
+    }
+  }
+  if (deletingTables.size === 0 && updatedColumns.size === 0) return;
+  const tables = database.prepare(
+    "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT GLOB 'sqlite_*'",
+  ).all();
+  const mutatingActions = new Set(["CASCADE", "SET NULL", "SET DEFAULT"]);
+  const primaryKeys = new Map<string, string[]>();
+  for (const { name } of tables) {
+    if (typeof name !== "string") throw new Error("Workspace database foreign key schema could not be inspected.");
+    for (const foreignKey of database.prepare(`PRAGMA foreign_key_list(${quoteIdentifier(name)})`).iterate()) {
+      if (typeof foreignKey.table !== "string") throw new Error("Workspace database foreign key schema could not be inspected.");
+      const parent = foreignKey.table.toLowerCase();
+      const deletionMutates = deletingTables.has(parent) && mutatingActions.has(String(foreignKey.on_delete));
+      const changedColumns = updatedColumns.get(parent);
+      let updateMutates = false;
+      if (changedColumns !== undefined && mutatingActions.has(String(foreignKey.on_update))) {
+        if (typeof foreignKey.to === "string") updateMutates = changedColumns.has(foreignKey.to.toLowerCase());
+        else {
+          let columns = primaryKeys.get(parent);
+          if (columns === undefined) {
+            columns = database.prepare(`PRAGMA table_info(${quoteIdentifier(foreignKey.table)})`).all()
+              .filter(column => Number(column.pk) > 0 && typeof column.name === "string")
+              .map(column => String(column.name).toLowerCase());
+            primaryKeys.set(parent, columns);
+          }
+          updateMutates = columns.some(column => changedColumns.has(column));
+        }
+      }
+      if (deletionMutates || updateMutates) {
+        throw new Error("Workspace database merge would risk changing retained rows through a foreign key action.");
+      }
+    }
+  }
+}
+
 function executeOperations(
   database: DatabaseSync,
   operations: readonly MergeOperation[],
@@ -1590,14 +1644,14 @@ function executeOperations(
       const columns = [descriptor.keyColumn, ...descriptor.valueColumns];
       database
         .prepare(
-          `INSERT INTO ${quoteIdentifier(descriptor.name)} (${columns.map(quoteIdentifier).join(", ")}) VALUES (${columns.map(() => "?").join(", ")})`,
+          `INSERT OR ABORT INTO ${quoteIdentifier(descriptor.name)} (${columns.map(quoteIdentifier).join(", ")}) VALUES (${columns.map(() => "?").join(", ")})`,
         )
         .run(operation.key, ...boundValues);
       continue;
     }
     const result = database
       .prepare(
-        `UPDATE ${quoteIdentifier(descriptor.name)} SET ${descriptor.valueColumns.map((column) => `${quoteIdentifier(column)} = ?`).join(", ")} WHERE ${quoteIdentifier(descriptor.keyColumn)} = ?`,
+        `UPDATE OR ABORT ${quoteIdentifier(descriptor.name)} SET ${descriptor.valueColumns.map((column) => `${quoteIdentifier(column)} = ?`).join(", ")} WHERE ${quoteIdentifier(descriptor.keyColumn)} = ?`,
       )
       .run(...boundValues, operation.key);
     if (result.changes !== 1) {

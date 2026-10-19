@@ -1,3 +1,5 @@
+import type { OfflineApplyDiagnostics } from "./helper/diagnostics";
+
 export type JsonPrimitive = string | number | boolean | null;
 export type JsonValue = JsonPrimitive | JsonValue[] | { [key: string]: JsonValue };
 
@@ -457,6 +459,8 @@ export interface DiagnosticSnapshot {
   repositoryPath: string | null;
   deviceId: string | null;
   pendingDatabaseChanges: number;
+  pendingSummary?: { ready: number; deferred: number; excluded: number };
+  offlineApply?: OfflineApplyDiagnostics;
   pending: DiagnosticPendingChange[];
   conflicts: number;
   conflictResourceIds: string[];

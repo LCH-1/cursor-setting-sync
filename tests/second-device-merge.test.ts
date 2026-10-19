@@ -1,4 +1,4 @@
-import { execFile, execFileSync } from "node:child_process";
+import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -29,7 +29,7 @@ import {
   captureWorkspaceDatabaseSnapshot,
   serializeWorkspaceDatabaseSnapshot,
 } from "../src/helper/workspaceDatabaseMerge";
-import { parseCursorProcessIds } from "../src/platform/compatibility";
+import { cursorIsRunning } from "./support/cursorProcesses";
 import type { HelperChange, HelperRequest, HelperResult } from "../src/helper/types";
 import type { CursorPaths } from "../src/platform/paths";
 import type { ResourceSnapshot } from "../src/types";
@@ -67,24 +67,6 @@ const CHAT_PLACED = "3f8f0a52-2f21-4a53-9f6b-1a2b3c4d5e6f";
 const CHAT_UNPLACEABLE = "8c2e1b74-5a63-4d19-b0f2-77e9a1c4d3b8";
 
 const temporaryRoots: string[] = [];
-
-function cursorIsRunning(): boolean {
-  try {
-    const listing =
-      process.platform === "win32"
-        ? execFileSync("tasklist", [
-            "/FI",
-            "IMAGENAME eq Cursor.exe",
-            "/FO",
-            "CSV",
-            "/NH",
-          ]).toString()
-        : execFileSync("ps", ["-axo", "pid=,comm="]).toString();
-    return parseCursorProcessIds(listing, process.platform).length > 0;
-  } catch {
-    return true;
-  }
-}
 
 const releaseRun =
   process.env.CI === "true" || process.env.REQUIRE_SQLITE_BACKUP === "1";
