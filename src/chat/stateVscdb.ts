@@ -1442,14 +1442,14 @@ export class StateVscdbChatAdapter implements ResourceAdapter {
           (activeSweep === null ||
             settlement === undefined ||
             settlement.coreVerifiedAt < activeSweep.startedAt);
+        const incompleteContinuationNeedsVerification = this.options.offline === true &&
+          projection?.kind === "chat" && projection.semanticHash === projection.sourceChatCoreHash &&
+          this.chunkStore?.hasCurrentIncompleteChat?.(resourceId, projection.sourceChatCoreHash) === true &&
+          !acknowledgedPendingSnapshots.has(resourceId);
         const exactCoreVerificationRequired =
           settlement === undefined &&
           (this.forcedCoreVerificationResourceIds.has(resourceId) ||
-            (this.options.offline === true && this.chunkStore !== undefined && !acknowledgedPendingSnapshots.has(resourceId) &&
-              projection?.kind === "chat" && typeof projection.sourceBubbleCount === "number" &&
-              projection.sourceBubbleCount > MAX_CHAT_CORE_METADATA_ROWS &&
-              this.chunkStore.hasCurrentIncompleteChat?.(resourceId) === true &&
-              this.chunkStore.hasCurrentCompleteChunkedChat?.(resourceId, projection.versionId) !== true) ||
+            (incompleteContinuationNeedsVerification && projection?.kind === "chat") ||
             (projection?.requiresAgentKvRecapture === true && !acknowledgedPendingSnapshots.has(resourceId)));
         if (
           settlement !== undefined &&
@@ -1621,7 +1621,8 @@ export class StateVscdbChatAdapter implements ResourceAdapter {
               : MAX_CHAT_INTERACTIVE_CAPTURE_BYTES,
             this.observedCoreResourceIds.has(resourceId),
             this.chunkStore,
-            this.incompleteCoreObservations.has(resourceId) || this.overflowIncompleteCoreObservations.has(resourceId),
+            incompleteContinuationNeedsVerification || this.incompleteCoreObservations.has(resourceId) ||
+              this.overflowIncompleteCoreObservations.has(resourceId),
           );
           // Deep verification can materialize several megabytes of SQLite
           // text and canonical JSON for one conversation. Yield between those
@@ -2771,6 +2772,12 @@ async function captureChat(
           projection.sourceHeaderFingerprint === headerFingerprint) {
         rememberObservedChatSource(projection, header.lastUpdatedAt, manifest.bubbleCount,
           manifest.chatCoreHash, headerFingerprint);
+        if (!manifest.continuationComplete && manifest.agentKvMissingCount > 0 &&
+            projection.semanticHash === manifest.chatCoreHash &&
+            chunkStore!.hasCurrentIncompleteChat?.(resourceId, manifest.chatCoreHash) === true) {
+          // The authenticated tip already defers this unchanged core for missing blobs.
+          return { kind: "unchanged" };
+        }
         return manifest.continuationComplete
           ? { kind: "unchanged", continuationVerified: true }
           : { kind: "observed-core", warning: chunkedCoreObservationWarning(resourceId) };

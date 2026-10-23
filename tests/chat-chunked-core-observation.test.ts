@@ -139,8 +139,9 @@ async function verifiedFinalGuardCount(f: Awaited<ReturnType<typeof fixture>>, c
 }
 
 describe("chunked exact-core observations", () => {
-  it.each([false, true])("republishes a complete local graph when an incoming incomplete tip has the same legacy core (forced: %s)", async forced => {
-    const f = await fixture();
+  it.each([[false, false], [true, false], [false, true]])("republishes a complete local graph when an incoming incomplete tip has the same legacy core (forced: %s, byte-chunked: %s)", async (forced, largeValues) => {
+    const f = await fixture(largeValues);
+    if (largeValues) f.repository.setMaxPayloadBytes(128 * 1024 * 1024);
     const database = new DatabaseSync(f.request.paths.globalDatabase, { readOnly: true });
     let legacyContent: Buffer;
     try {
@@ -166,10 +167,10 @@ describe("chunked exact-core observations", () => {
     new EventReconciler().reconcile(await f.repository.listEvents(), f.repository.state, null);
     expect(f.repository.state.projections[RESOURCE]).toEqual(legacyProjection);
     expect(f.repository.hasCurrentIncompleteChat(RESOURCE)).toBe(true);
-    expect(legacyProjection!.sourceBubbleCount).toBeGreaterThan(MAX_CHAT_CORE_METADATA_ROWS);
+    expect(legacyProjection!.sourceBubbleCount).toBe(f.manifest.bubbleCount);
     const adapter = forced ? forcedAdapter(f) : new StateVscdbChatAdapter(f.request.paths,
       { offline: true, periodicDeepVerification: false });
-    adapter.setMaxPayloadBytes(MAX_PAYLOAD_BYTES);
+    adapter.setMaxPayloadBytes(largeValues ? 128 * 1024 * 1024 : MAX_PAYLOAD_BYTES);
     adapter.setChatChunkStore(f.repository);
     const recovered = await adapter.scan(f.repository.state.projections);
     expect(recovered.warnings).toEqual([]);

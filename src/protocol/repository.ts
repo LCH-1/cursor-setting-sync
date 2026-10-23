@@ -3119,9 +3119,10 @@ export class SyncRepository {
       tip.metadata.agentKvMissingCount === 0);
   }
 
-  hasCurrentIncompleteChat(resourceId: string): boolean {
+  hasCurrentIncompleteChat(resourceId: string, coreHash?: string): boolean {
     return (this.state.tips[resourceId] ?? []).some(tip =>
       tip.kind === "chat" && tip.operation === "put" &&
+      (coreHash === undefined || tip.metadata?.chatCoreHash === coreHash) &&
       (tip.metadata?.chatSnapshotSchemaVersion === 2 || tip.metadata?.chatSnapshotSchemaVersion === 3) &&
       (tip.metadata.continuationComplete === false ||
         (typeof tip.metadata.agentKvMissingCount === "number" && tip.metadata.agentKvMissingCount > 0)));

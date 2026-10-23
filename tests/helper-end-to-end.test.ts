@@ -459,7 +459,7 @@ describeBuilt("the offline helper, end to end", () => {
         if (mode === "local-edit") {
           expect((result.warnings ?? []).every(warning => warning.includes(resourceIds[0]!))).toBe(true);
         } else {
-          expect(result.warnings).toEqual([]);
+          expect(result.warnings, JSON.stringify(result.warnings)).toEqual([]);
         }
         if (mode === "missing-payload") {
           expect(result.skipped.some(reason => reason.includes(resourceIds[0]!) && reason.includes("payload"))).toBe(true);
