@@ -1,12 +1,15 @@
-import { cp, mkdtemp, rm } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { prepareChatConflictResolution } from "../src/chat/conflictResolution";
+import { prepareChatConflictResolution, prepareHistoricalChunkedContinuationRecovery } from "../src/chat/conflictResolution";
+import { captureChunkedChat, chunkedChatMetadata, parseChunkedChat, stageChunkedChat, stagedRow } from "../src/chat/chunked";
 import { mergeChatSnapshotBuffers } from "../src/chat/chatMerge";
 import { verifyPortableChatContinuationClosure } from "../src/chat/continuationClosure";
 import { parsePortableChatSnapshot, portableChatCoreHash, type PortableChatSnapshot, type PortableChatSnapshotV1, type PortableChatSnapshotV2 } from "../src/chat/stateVscdb";
 import { mergeOfflineChatConflicts } from "../src/helper/chatConflictMerge";
+import { migrateOfflineChatTips } from "../src/helper/chatMigration";
 import type { HelperRequest } from "../src/helper/types";
 import { canonicalBytes, sha256 } from "../src/protocol/canonical";
 import { EventReconciler } from "../src/protocol/reconciler";
@@ -24,6 +27,95 @@ afterEach(async () => {
 });
 
 describe("the shared chat merge and latest policy", () => {
+  it.each([[1, "mixed"], [2, "mixed"], [1, "history"], [2, "history"],
+    [1, "missing-root"], [1, "tampered"], [1, "online"], [1, "history-tampered"],
+    [1, "history-migration"], [2, "history-migration"]] as const)(
+    "preserves the latest v%i core and an older authenticated chunked continuation (%s)", async (schemaVersion, mode) => {
+    const repository = await fixture();
+    const blob = Buffer.alloc(0);
+    const legacy = legacyChat("latest local edit", [sha256(blob)]);
+    const latest: PortableChatSnapshot = schemaVersion === 1 ? legacy : { ...legacy, schemaVersion: 2,
+      agentKv: { blobs: [], referencedIds: [sha256(blob)], missingIds: [sha256(blob)] } };
+    const database = new DatabaseSync(":memory:");
+    database.exec("CREATE TABLE cursorDiskKV(key TEXT PRIMARY KEY,value BLOB)");
+    let manifest;
+    try {
+      const insert = database.prepare("INSERT INTO cursorDiskKV VALUES (?,?)");
+      insert.run(latest.composerData.key, Buffer.from(latest.composerData.valueBase64, "base64").toString("utf8"));
+      insert.run(latest.bubbles[0]!.key, JSON.stringify({ text: "older remote edit" }));
+      insert.run(`agentKv:blob:${sha256(blob)}`, blob);
+      manifest = await captureChunkedChat(database, { ...latest.header, value: '{"name":"older title"}' }, repository);
+    } finally { database.close(); }
+    const source = canonicalBytes(manifest);
+    await repository.publish([{ resourceId, kind: "chat", content: source, semanticHash: sha256(source), parents: [],
+      metadata: chunkedChatMetadata(manifest) }], []);
+    if (mode === "missing-root") latest.composerData.valueBase64 = Buffer.from(JSON.stringify({
+      fullConversationHeadersOnly: [{ bubbleId: "active" }],
+      conversationState: `~${Buffer.concat([Buffer.from([10, 32]), Buffer.from(sha256(Buffer.from("unavailable newer root")), "hex")]).toString("base64")}`,
+    })).toString("base64");
+    const latestTip = await publish(repository, latest);
+    const current = await conflict(repository);
+    let tips = repository.state.tips[resourceId]!.map(tip => tip.versionId).sort();
+    if (mode.startsWith("history")) {
+      const content = canonicalBytes(latest);
+      await repository.publish([{ resourceId, kind: "chat", content, semanticHash: sha256(content), parents: tips,
+        metadata: { syncOrigin: "auto-merge", chatResolutionStrategy: "latest", chatSnapshotSchemaVersion: schemaVersion,
+          chatCoreHash: portableChatCoreHash(latest), chatResolutionCoreHash: portableChatCoreHash(latest),
+          chatResolutionOrigin: { versionId: latestTip.versionId, eventHash: latestTip.eventHash,
+            lamport: latestTip.lamport, deviceId: latestTip.deviceId },
+          ...(schemaVersion === 2 ? { agentKvBlobCount: 0, agentKvReferencedCount: 1, agentKvMissingCount: 1 } : {}) } }], []);
+      new EventReconciler().reconcile(await repository.listEvents(), repository.state, null);
+      tips = repository.state.tips[resourceId]!.map(tip => tip.versionId);
+    }
+    if (mode.endsWith("tampered")) {
+      const read = repository.readObject.bind(repository);
+      vi.spyOn(repository, "readObject").mockImplementation(async reference =>
+        manifest.parts.some(part => part.payload.objectId === reference.objectId) ? Buffer.from("tampered source") : read(reference));
+    }
+    let result = mode.startsWith("history")
+      ? await prepareHistoricalChunkedContinuationRecovery(repository, resourceId, repository.state.tips[resourceId]![0]!, options)
+      : await prepareChatConflictResolution(repository, current, { ...options, offline: mode !== "online" });
+    if (mode === "history-migration") {
+      const storageRoot = join(repository.root, "migration-state");
+      await mkdir(storageRoot);
+      const globalDatabase = join(storageRoot, "state.vscdb");
+      const live = new DatabaseSync(globalDatabase);
+      live.exec("CREATE TABLE cursorDiskKV(key TEXT PRIMARY KEY,value BLOB)");
+      live.close();
+      const request = { storageRoot, paths: { globalDatabase }, expectedCursorVersion: producer.cursorVersion,
+        expectedVscodeVersion: producer.vscodeVersion, extensionVersion: producer.extensionVersion,
+        syncOptions: { maxPayloadBytes: repository.maxPayloadBytes } } as HelperRequest;
+      const guard = vi.fn(async () => {});
+      expect(await migrateOfflineChatTips(repository, request, guard, () => {})).toEqual({ published: 1, warnings: [] });
+      expect(guard).toHaveBeenCalled();
+      const recovered = await repository.readVersion(repository.state.tips[resourceId]![0]!.versionId);
+      result = { ...recovered.change, kind: "chat", content: recovered.content! };
+      expect(repository.state.pendingDatabaseChanges).toHaveLength(1);
+      expect(repository.state.pendingDatabaseChanges[0]!.blockedReason).toBeUndefined();
+      expect(await migrateOfflineChatTips(repository, request, guard, () => {})).toEqual({ published: 0, warnings: [] });
+      const untouched = new DatabaseSync(globalDatabase, { readOnly: true });
+      try { expect(untouched.prepare("SELECT count(*) AS n FROM cursorDiskKV").get()!.n).toBe(0); }
+      finally { untouched.close(); }
+    }
+    if (["missing-root", "tampered", "online", "history-tampered"].includes(mode)) {
+      expect(result).toBeNull();
+      expect(repository.state.tips[resourceId]!.map(tip => tip.versionId).sort()).toEqual([...tips].sort());
+      return;
+    }
+    expect(result?.metadata?.chatSnapshotSchemaVersion).toBe(3);
+    expect(result?.parents).toEqual(tips);
+    expect(result?.metadata?.chatResolutionOrigin).toMatchObject({ versionId: latestTip.versionId });
+    const complete = parseChunkedChat(result!.content);
+    expect(complete.chatCoreHash).toBe(portableChatCoreHash(latest));
+    expect(complete.continuationComplete).toBe(true);
+    expect(complete.agentKvBlobCount).toBe(1);
+    const staged = await stageChunkedChat(repository, complete);
+    try { expect(stagedRow(staged.database, latest.bubbles[0]!.key)).toEqual(latest.bubbles[0]); }
+    finally { await staged.dispose(); }
+    if (mode !== "history-migration") await repository.publish([result!], []);
+    expect(new EventReconciler().reconcile(await repository.listEvents(), repository.state, null).conflicts).toEqual([]);
+  });
+
   it("publishes a complete novel union before considering latest fallback", async () => {
     const repository = await fixture();
     const first = chat("shared");

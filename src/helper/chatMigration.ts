@@ -12,6 +12,7 @@ import { canInspectChatCompatibility } from "../chat/dataCompatibility";
 import type { ResourceTip } from "../types";
 import type { HelperRequest } from "./types";
 import { withManagedChatBackupLookup } from "./chatBackupRecovery";
+import { prepareHistoricalChunkedContinuationRecovery } from "../chat/conflictResolution";
 
 export function helperAcceptsChatProducer(tip: ResourceTip, request: HelperRequest): boolean {
   const producer = effectiveTipProducer(tip);
@@ -46,6 +47,27 @@ export async function migrateOfflineChatTips(
   }, async recovery => {
   for (const candidate of candidates) {
     if (!helperAcceptsChatProducer(candidate.tip, request)) {
+      continue;
+    }
+    await beforeCandidate();
+    const historical = await prepareHistoricalChunkedContinuationRecovery(repository, candidate.resourceId, candidate.tip, {
+      offline: true, tipsAllowed: tips => tips.every(tip => helperAcceptsChatProducer(tip, request)),
+      target: { cursorVersion: request.expectedCursorVersion, vscodeVersion: request.expectedVscodeVersion,
+        extensionVersion: request.extensionVersion,
+        ...(request.cursorDataSchema === undefined ? {} : { cursorDataSchema: request.cursorDataSchema }) },
+      beforeChunk: async () => { await beforeCandidate(); heartbeat(); },
+      onWarning: warning => warnings.push(warning),
+    }).catch((error: unknown) => {
+      warnings.push(`Historical continuation recovery for ${candidate.resourceId} was deferred: ${error instanceof Error ? error.message : String(error)}`);
+      return null;
+    });
+    if (historical !== null) {
+      await beforeCandidate();
+      const current = repository.state.tips[candidate.resourceId] ?? [];
+      if (current.length === 1 && current[0]!.versionId === candidate.tip.versionId) {
+        await repository.publish([historical], []);
+        publishedIds.add(candidate.resourceId);
+      }
       continue;
     }
     const attemptIdentity = `${candidate.tip.versionId}\n${request.syncOptions.maxPayloadBytes}\n${request.cursorDataSchema ?? request.expectedCursorVersion}`;

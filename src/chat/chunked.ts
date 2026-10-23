@@ -113,6 +113,7 @@ function finishCoreHash(hash: ReturnType<typeof createHash>, composer: PortableK
 /** The caller holds a SQLite read transaction, so every part belongs to one generation. */
 export async function captureChunkedChat(
   database: DatabaseSync, header: PortableComposerHeader, store: ChatChunkStore,
+  onField?: AgentKvWalkOptions["onField"],
 ): Promise<ChunkedChatManifest> {
   const composer = readRow(database, `composerData:${header.composerId}`);
   if (composer === undefined) { throw new Error("Chat composer data disappeared."); }
@@ -165,6 +166,7 @@ export async function captureChunkedChat(
     if (value.byteLength > remainingBytes) { return { status: "over-budget" }; }
     return { status: "found", key, bytes: value, valueType: row.valueType === "blob" ? "blob" : "text" };
   }, { limits: { maxNodes: 50_000, maxBytes: CHUNKED_CHAT_MAX_BYTES, maxDepth: 256, maxProtobufDepth: 64 },
+    ...(onField === undefined ? {} : { onField }),
     blobSink: async (blob) => append({ key: blob.key, valueType: blob.valueType ?? "text", valueBase64: blob.bytes.toString("base64") }) });
   await flush();
   return { schemaVersion: 3, composerId: header.composerId, header, parts, bubbleCount: count,
@@ -237,7 +239,7 @@ export async function stageChunkedChat(store: ChatChunkStore, m: ChunkedChatMani
   if (!m.continuationComplete || m.agentKvMissingCount !== 0) { throw new Error("Chat continuation snapshot is incomplete."); }
   const root = await mkdtemp(join(tmpdir(), "cursor-sync-chat-"));
   const database = openDatabase(join(root, "stage.sqlite"));
-  const dispose = async () => { database.close(); await rm(root, { recursive: true, force: true }); };
+  const dispose = async () => { database.close(); await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); };
   try {
     database.exec("CREATE TABLE kv(key TEXT PRIMARY KEY, value BLOB, valueType TEXT, kind TEXT); BEGIN");
     const insert = database.prepare("INSERT INTO kv VALUES(?,?,?,?)");

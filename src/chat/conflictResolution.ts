@@ -1,5 +1,5 @@
 import { MAX_HELPER_SINGLE_CHAT_BYTES, MAX_PARENTS_PER_CHANGE } from "../constants";
-import { compareCodeUnits, sha256 } from "../protocol/canonical";
+import { canonicalBytes, compareCodeUnits, sha256 } from "../protocol/canonical";
 import { compareTips } from "../protocol/reconciler";
 import type { ResourceVersionMetadata, ResourceVersionOrdering, SyncRepository } from "../protocol/repository";
 import { effectiveSyncOrigin, effectiveVersionProducer } from "../sync/versionPolicy";
@@ -15,7 +15,7 @@ import {
 import { verifyPortableChatContinuationClosure } from "./continuationClosure";
 import { parsePortableChatSnapshot, portableChatCoreHash, type PortableChatSnapshot } from "./stateVscdb";
 import { chatHeaderTitle } from "./title";
-import { assertChunkedChatMetadata, chunkedChatMetadata, parseChunkedChat, stageChunkedChat } from "./chunked";
+import { assertChunkedChatMetadata, captureChunkedChat, CHUNKED_CHAT_MAX_BYTES, chunkedChatMetadata, parseChunkedChat, stageChunkedChat } from "./chunked";
 import { chatCompatibilityFieldObserver, requiresCrossVersionInspection, type ChatCompatibilityTarget } from "./dataCompatibility";
 
 const MAX_RESOLUTION_SOURCES = 16;
@@ -139,6 +139,15 @@ export async function prepareChatConflictResolution(
     candidate.snapshot = snapshot;
     return true;
   };
+  const chunkedSources = candidates.filter(candidate => candidate.data.change.metadata?.chatSnapshotSchemaVersion === 3);
+  if (chunkedSources.length > 0) {
+    if (!options.offline) {
+      options.onWarning?.(`Chat ${conflict.resourceId} requires offline chunk validation to preserve its latest core and continuation.`);
+      return null;
+    }
+    if (!(await load(latest))) return null;
+    return prepareMixedChunkedResolution(repository, conflict.resourceId, tips, latest, chunkedSources, options);
+  }
   if (canAttemptMerge) {
     let loaded = true;
     for (const candidate of candidates) {
@@ -210,6 +219,111 @@ export async function prepareChatConflictResolution(
   }
   return resolutionSnapshot(conflict.resourceId, tips, latest.content!, latest.snapshot!,
     latest.tip.metadata, latest.origin, "latest", true);
+}
+
+export async function prepareHistoricalChunkedContinuationRecovery(
+  repository: SyncRepository, resourceId: string, tip: ResourceTip, options: ResolutionOptions,
+): Promise<ResourceSnapshot | null> {
+  if (!options.offline || effectiveSyncOrigin(tip.metadata) !== "auto-merge" ||
+      tip.metadata?.chatResolutionStrategy !== "latest" || tip.metadata.chatSnapshotSchemaVersion === 3 ||
+      !options.tipsAllowed([tip])) return null;
+  const data = await repository.tryReadVersion(tip.versionId);
+  if (data?.content === null || data?.content === undefined || data.change.resourceId !== resourceId ||
+      data.change.kind !== "chat" || data.change.operation !== "put" ||
+      data.content.byteLength > Math.min(repository.maxPayloadBytes, MAX_HELPER_SINGLE_CHAT_BYTES) ||
+      data.content.byteLength !== tip.payload?.plainBytes || sha256(data.content) !== tip.semanticHash) return null;
+  const snapshot = parsePortableChatSnapshot(data.content);
+  if (`chat/${snapshot.composerId}` !== resourceId || !isPortableChatCoreUsable(snapshot, repository.maxPayloadBytes)) return null;
+  if (snapshot.schemaVersion === 2) {
+    const closure = await verifyPortableChatContinuationClosure(snapshot);
+    if (closure.status === "complete" || closure.status === "invalid" || closure.status === "unknown") return null;
+  }
+  const origin = await readOriginalChatOrdering(resourceId, tip, version => repository.tryReadVersionMetadata(version));
+  if (origin === null) return null;
+  const pending = [...data.change.parents];
+  const visited = new Set<string>([tip.versionId]);
+  const sources: Candidate[] = [];
+  while (pending.length > 0 && visited.size < MAX_ORIGIN_VERSIONS && sources.length < MAX_RESOLUTION_SOURCES) {
+    const version = pending.shift()!;
+    if (visited.has(version)) continue;
+    visited.add(version);
+    const parent = await repository.tryReadVersionMetadata(version);
+    if (parent === null || parent.ordering?.versionId !== version || parent.change.resourceId !== resourceId ||
+        parent.change.kind !== "chat" || parent.change.operation !== "put") continue;
+    const sourceTip: ResourceTip = { ...parent.change, ...parent.ordering, kind: "chat",
+      changeIndex: Number(version.slice(version.lastIndexOf("#") + 1)),
+      ...(parent.producer === undefined ? {} : { producer: parent.producer }) };
+    if (parent.change.metadata?.chatSnapshotSchemaVersion === 3 && options.tipsAllowed([sourceTip])) {
+      sources.push({ tip: sourceTip, data: parent, origin: parent.ordering });
+    }
+    pending.push(...parent.change.parents.filter(id => !visited.has(id)));
+  }
+  if (sources.length === 0) return null;
+  return prepareMixedChunkedResolution(repository, resourceId, [tip],
+    { tip, data, origin, snapshot, content: data.content }, sources, options);
+}
+
+async function prepareMixedChunkedResolution(
+  repository: SyncRepository, resourceId: string, tips: ResourceTip[], latest: Candidate,
+  sources: Candidate[], options: ResolutionOptions,
+): Promise<ResourceSnapshot | null> {
+  if (sources.length > MAX_RESOLUTION_SOURCES || latest.snapshot === undefined) return null;
+  const observerFor = (candidate: Candidate) => {
+    const producer = effectiveVersionProducer(candidate.data.change.metadata, candidate.data.producer);
+    if (options.target !== undefined && producer === undefined) throw new Error("Chat has no authenticated source producer.");
+    return options.target !== undefined && requiresCrossVersionInspection(producer, options.target)
+      ? chatCompatibilityFieldObserver(producer!, options.target) : undefined;
+  };
+  const store = {
+    maxPayloadBytes: repository.maxPayloadBytes,
+    writeChatChunk: async (content: Buffer) => { await options.beforeChunk?.(); return repository.writeChatChunk(content); },
+    readObject: async (reference: Parameters<SyncRepository["readObject"]>[0]) => {
+      await options.beforeChunk?.(); return repository.readObject(reference);
+    },
+  };
+  let remainingSourceBytes = CHUNKED_CHAT_MAX_BYTES;
+  for (const source of sources) {
+    try {
+      if (!declaredInputsFit([source.data.change.payload?.plainBytes], repository.maxPayloadBytes, MAX_HELPER_SINGLE_CHAT_BYTES)) {
+        throw new Error("Chat source manifest exceeds its bounded work limit.");
+      }
+      const data = await repository.tryReadVersion(source.tip.versionId);
+      if (data?.content === null || data?.content === undefined || sha256(data.content) !== source.tip.semanticHash ||
+          data.content.byteLength !== source.data.change.payload?.plainBytes) throw new Error("Chat source authentication failed.");
+      const manifest = parseChunkedChat(data.content);
+      const sourceBytes = manifest.parts.reduce((sum, part) => sum + part.payload.plainBytes, 0);
+      if (sourceBytes > remainingSourceBytes) throw new Error("Chat continuation sources exceed the aggregate work limit.");
+      remainingSourceBytes -= sourceBytes;
+      if (`chat/${manifest.composerId}` !== resourceId) throw new Error("Chat source has a different composer.");
+      assertChunkedChatMetadata(manifest, source.data.change.metadata);
+      const sourceObserver = observerFor(source);
+      const staged = await stageChunkedChat(store, manifest, sourceObserver?.onField);
+      try {
+        if (sourceObserver?.reason()) throw new Error(sourceObserver.reason()!);
+        const snapshot = latest.snapshot;
+        const insert = staged.database.prepare("INSERT OR REPLACE INTO kv(key,value,valueType,kind) VALUES(?,?,?,?)");
+        staged.database.exec("BEGIN; DELETE FROM kv WHERE kind='core'");
+        for (const row of [snapshot.composerData, ...snapshot.bubbles]) {
+          insert.run(row.key, Buffer.from(row.valueBase64, "base64"), row.valueType ?? "text", "core");
+        }
+        if (snapshot.schemaVersion === 2) for (const row of snapshot.agentKv.blobs) {
+          insert.run(row.key, Buffer.from(row.valueBase64, "base64"), row.valueType ?? "text", "agent-kv");
+        }
+        staged.database.exec("COMMIT; CREATE TEMP VIEW cursorDiskKV AS SELECT key, CASE WHEN valueType='text' THEN CAST(value AS TEXT) WHEN valueType='null' THEN NULL ELSE value END AS value FROM kv");
+        const latestObserver = observerFor(latest);
+        const complete = await captureChunkedChat(staged.database, snapshot.header, store, latestObserver?.onField);
+        if (!complete.continuationComplete || complete.agentKvMissingCount !== 0 || latestObserver?.reason() ||
+            complete.chatCoreHash !== portableChatCoreHash(snapshot)) throw new Error("Latest chat continuation could not be verified.");
+        const content = canonicalBytes(complete);
+        return exactResolutionSnapshot(resourceId, tips, content,
+          { ...chatMetadataForExactSnapshot(latest.tip.metadata, snapshot), ...chunkedChatMetadata(complete) },
+          complete.chatCoreHash, latest.tip.metadata, latest.origin, "latest", false);
+      } finally { await staged.dispose(); }
+    } catch (error) {
+      options.onWarning?.(`Chat ${resourceId} could not preserve a chunked continuation: ${error instanceof Error ? error.message : String(error)}; its original versions remain available.`);
+    }
+  }
+  return null;
 }
 
 function resolutionSnapshot(
