@@ -157,7 +157,10 @@ describe("actual cross-version chat data compatibility", () => {
     expect(canInspectChatCompatibility(producer, { cursorVersion: "3.23.23" })).toBe(false);
   });
   it("preserves unknown-field protection even when both profiles contain it", async () => {
-    expect(await reason(bytesField(42, Buffer.from("id")), { targetSchema: legacy["3.24.9"] })).toContain("cannot be verified");
+    const unknown = structuredClone(decodeCursorDataSchema(legacy["3.24.9"]));
+    unknown.messages[conversation]!.push({ no: 500, name: "unknown_reference", kind: "scalar", T: 12 });
+    const schema = encodeCursorDataSchema(unknown);
+    expect(await reason(bytesField(500, Buffer.alloc(32)), { source: { ...producer, cursorDataSchema: schema }, targetSchema: schema })).toContain("cannot be verified");
   });
   it("keeps missing and damaged continuation blobs blocked", async () => {
     const missing = Buffer.from("a".repeat(64), "hex");

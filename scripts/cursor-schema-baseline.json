@@ -296,6 +296,47 @@
         "no": 40,
         "opt": true,
         "T": "agent.v1.TurnTelemetryState"
+      },
+      {
+        "kind": "scalar",
+        "name": "mentioned_agent_ids",
+        "no": 42,
+        "repeated": true,
+        "T": 9
+      },
+      {
+        "kind": "message",
+        "name": "voice_call_utterances",
+        "no": 43,
+        "repeated": true,
+        "T": "agent.v1.VoiceCallUtterance"
+      },
+      {
+        "kind": "message",
+        "name": "voice_call_pending_answer",
+        "no": 44,
+        "opt": true,
+        "T": "agent.v1.VoiceCallPendingAnswer"
+      },
+      {
+        "kind": "scalar",
+        "name": "voice_call_time_task_ids",
+        "no": 45,
+        "repeated": true,
+        "T": 9
+      },
+      {
+        "kind": "scalar",
+        "name": "writes_voice_call_utterances",
+        "no": 46,
+        "T": 8
+      },
+      {
+        "kind": "scalar",
+        "name": "voice_calls_read_utterances",
+        "no": 47,
+        "opt": true,
+        "T": 8
       }
     ],
     "agent.v1.FileStateStructure": [
@@ -479,6 +520,27 @@
         "name": "long_reasoning_reminder_exposure_logged",
         "no": 12,
         "T": 8
+      },
+      {
+        "kind": "scalar",
+        "name": "assistant_text_step_indices",
+        "no": 13,
+        "repeated": true,
+        "T": 13
+      },
+      {
+        "kind": "scalar",
+        "name": "assistant_text_steps_recorded",
+        "no": 14,
+        "opt": true,
+        "T": 8
+      },
+      {
+        "kind": "scalar",
+        "name": "app_secrets_request_step_indices",
+        "no": 15,
+        "repeated": true,
+        "T": 13
       }
     ],
     "agent.v1.ShellConversationTurnStructure": [
@@ -673,6 +735,69 @@
         "no": 28,
         "opt": true,
         "T": 8
+      },
+      {
+        "kind": "message",
+        "name": "sender",
+        "no": 29,
+        "opt": true,
+        "T": "agent.v1.MessageSender"
+      },
+      {
+        "kind": "scalar",
+        "name": "forked_context",
+        "no": 30,
+        "opt": true,
+        "T": 9
+      },
+      {
+        "kind": "scalar",
+        "name": "reply_to",
+        "no": 31,
+        "opt": true,
+        "T": 9
+      },
+      {
+        "kind": "enum",
+        "name": "reply_audience",
+        "no": 32,
+        "opt": true,
+        "T": "agent.v1.ReplyAudience"
+      },
+      {
+        "kind": "scalar",
+        "name": "reply_to_tool_call_id",
+        "no": 33,
+        "opt": true,
+        "T": 9
+      },
+      {
+        "kind": "scalar",
+        "name": "during_voice_call",
+        "no": 34,
+        "opt": true,
+        "T": 8
+      },
+      {
+        "kind": "scalar",
+        "name": "inherits_voice_call",
+        "no": 35,
+        "opt": true,
+        "T": 8
+      },
+      {
+        "kind": "scalar",
+        "name": "voice_calls_read_utterances",
+        "no": 36,
+        "opt": true,
+        "T": 8
+      },
+      {
+        "kind": "scalar",
+        "name": "summarized_tool_call_id",
+        "no": 37,
+        "opt": true,
+        "T": 9
       }
     ],
     "agent.v1.SelectedContext": [
@@ -1388,13 +1513,6 @@
       },
       {
         "kind": "message",
-        "name": "update_pr_code_tour_tool_call",
-        "no": 50,
-        "oneof": "tool",
-        "T": "agent.v1.UpdatePrCodeTourToolCall"
-      },
-      {
-        "kind": "message",
         "name": "replace_env_tool_call",
         "no": 51,
         "oneof": "tool",
@@ -1542,13 +1660,6 @@
       },
       {
         "kind": "message",
-        "name": "adopt_tool_call",
-        "no": 72,
-        "oneof": "tool",
-        "T": "agent.v1.AdoptToolCall"
-      },
-      {
-        "kind": "message",
         "name": "get_agent_status_tool_call",
         "no": 73,
         "oneof": "tool",
@@ -1584,13 +1695,6 @@
       },
       {
         "kind": "message",
-        "name": "get_pr_code_tour_tool_call",
-        "no": 78,
-        "oneof": "tool",
-        "T": "agent.v1.GetPrCodeTourToolCall"
-      },
-      {
-        "kind": "message",
         "name": "write_canvas_tool_call",
         "no": 79,
         "oneof": "tool",
@@ -1609,6 +1713,76 @@
         "no": 81,
         "oneof": "tool",
         "T": "agent.v1.GenerateVideoToolCall"
+      },
+      {
+        "kind": "message",
+        "name": "x_search_tool_call",
+        "no": 82,
+        "oneof": "tool",
+        "T": "agent.v1.XSearchToolCall"
+      },
+      {
+        "kind": "message",
+        "name": "get_origin_pr_code_tour_tool_call",
+        "no": 83,
+        "oneof": "tool",
+        "T": "agent.v1.GetPrCodeTourToolCall"
+      },
+      {
+        "kind": "message",
+        "name": "update_origin_pr_code_tour_tool_call",
+        "no": 84,
+        "oneof": "tool",
+        "T": "agent.v1.UpdatePrCodeTourToolCall"
+      },
+      {
+        "kind": "message",
+        "name": "list_tracked_tasks_tool_call",
+        "no": 85,
+        "oneof": "tool",
+        "T": "agent.v1.ListTrackedTasksToolCall"
+      },
+      {
+        "kind": "message",
+        "name": "create_tracked_tasks_tool_call",
+        "no": 86,
+        "oneof": "tool",
+        "T": "agent.v1.CreateTrackedTasksToolCall"
+      },
+      {
+        "kind": "message",
+        "name": "update_tracked_tasks_tool_call",
+        "no": 87,
+        "oneof": "tool",
+        "T": "agent.v1.UpdateTrackedTasksToolCall"
+      },
+      {
+        "kind": "message",
+        "name": "delete_tracked_tasks_tool_call",
+        "no": 88,
+        "oneof": "tool",
+        "T": "agent.v1.DeleteTrackedTasksToolCall"
+      },
+      {
+        "kind": "message",
+        "name": "update_tracked_task_statuses_tool_call",
+        "no": 89,
+        "oneof": "tool",
+        "T": "agent.v1.UpdateTrackedTaskStatusesToolCall"
+      },
+      {
+        "kind": "message",
+        "name": "create_project_tool_call",
+        "no": 90,
+        "oneof": "tool",
+        "T": "agent.v1.CreateProjectToolCall"
+      },
+      {
+        "kind": "message",
+        "name": "update_tracked_task_tags_tool_call",
+        "no": 91,
+        "oneof": "tool",
+        "T": "agent.v1.UpdateTrackedTaskTagsToolCall"
       }
     ],
     "agent.v1.ReadToolCall": [
@@ -1862,8 +2036,8 @@
       }
     ]
   },
-  "cursorVersion": "3.23.23",
+  "cursorVersion": "3.27.12",
   "vscodeVersion": "1.128.0",
-  "commit": "2dac2428994fe34f12658d9ecad1541b98db2c00",
-  "observedAt": "2026-10-08T03:14:07.430Z"
+  "commit": "df132ffba90dfc15a12e6b8f020ba4e5d026c4b0",
+  "observedAt": "2026-10-23T12:30:23.497Z"
 }

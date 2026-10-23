@@ -1328,8 +1328,7 @@ describe("running ordinary apply drift guard", () => {
       updated.messages["agent.v1.ConversationStateStructure"]!.push(decodeCursorDataSchema(legacySchemas["3.24.9"]).messages["agent.v1.ConversationStateStructure"]!.find(f => f.no === 42)!);
       internals.compatibility.cursorDataSchema = encodeCursorDataSchema(updated);
       expect(await internals.refreshPendingVersionCompatibility(fixture.repository)).toBe(true);
-      // The descriptor mismatch is gone, but the parser still cannot walk this new field.
-      expect(pending.blockedReason).toContain("continuation cannot be verified");
+      expect(pending.blockedReason).toBeUndefined();
       expect(await internals.refreshPendingVersionCompatibility(fixture.repository)).toBe(false);
     }
     fixture.manager.dispose();

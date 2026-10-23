@@ -646,7 +646,7 @@ describe("agentKv conversation graph", () => {
     expect(result.roots).toEqual([]);
   });
 
-  it.each([25, 26, 27])("refuses non-scalar or unknown user-message field %i", async (field) => {
+  it.each([25, 26, 500])("refuses non-scalar or unknown user-message field %i", async (field) => {
     const user = bytesField(field, Buffer.alloc(32));
     const userId = sha256(user);
     const turn = bytesField(1, bytesField(1, Buffer.from(userId, "hex")));

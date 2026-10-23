@@ -11,7 +11,8 @@ const root = resolve(import.meta.dirname, "..");
 const bundleRelative = "out/vs/workbench/workbench.desktop.main.js";
 const options = parseArgs(process.argv.slice(2));
 await mkdir(options.outdir, { recursive: true });
-const corePath = join(options.outdir, `schema-inspector-${process.pid}.mjs`);
+await mkdir(join(root, "tmp"), { recursive: true });
+const corePath = join(root, "tmp", `schema-inspector-${process.pid}.mjs`);
 const built = await build({
   entryPoints: [join(root, "src/monitor/cursorSchema.ts")],
   bundle: true, write: false, platform: "node", format: "esm", packages: "external",
@@ -49,7 +50,10 @@ for (const track of options.appRoot ? ["installed"] : options.tracks) {
       commit: release?.commitSha ?? product.commit ?? "unknown", observedAt: new Date().toISOString(),
     };
     await writeFile(join(reportPath, "observed-schema.json"), JSON.stringify(observed, null, 2) + "\n");
-    if (options.writeBaseline) await writeFile(options.baseline, JSON.stringify(observed, null, 2) + "\n");
+    if (options.writeBaseline) {
+      if (gaps.length) throw new Error(`Cannot approve a baseline with ${gaps.length} unsupported continuation parser fields`);
+      await writeFile(options.baseline, JSON.stringify(observed, null, 2) + "\n");
+    }
     report = {
       track, version: product.version, commit: observed.commit,
       baselineVersion: baseline?.cursorVersion ?? null,

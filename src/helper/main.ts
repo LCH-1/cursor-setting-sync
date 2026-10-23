@@ -1,4 +1,4 @@
-import { inertCursorProcessIds } from "./processClassification";
+import { inertCursorProcessIds, recheckCursorProcessIds } from "./processClassification";
 import { execFile, spawn } from "node:child_process";
 import { promisify } from "node:util";
 import { readFile, readdir, rm } from "node:fs/promises";
@@ -2949,7 +2949,7 @@ async function otherCursorProcessIds(
     return survivors;
   }
   const inert = await inertCursorProcessIds(survivors, platform);
-  return survivors.filter((pid) => !inert.has(pid));
+  return recheckCursorProcessIds(survivors.filter((pid) => !inert.has(pid)), pid => { process.kill(pid, 0); });
 }
 
 function isProcessAlive(pid: number): boolean {

@@ -304,8 +304,8 @@ node scripts/cursor-schema-watch.mjs --app-root "$env:LOCALAPPDATA/Programs/curs
 ```
 
 Reports are written under `tmp/cursor-schema-watch`. To capture an inventory after
-reviewing a new installation, add `--write-baseline`; this explicit operation does
-not approve compatibility or suppress unsupported-field findings. A matching
+reviewing a new installation, add `--write-baseline`. Unsupported parser fields
+prevent approval and leave the existing baseline unchanged. A matching
 inventory is not proof of database integrity or successful backup/restore. Public
 release timing and GitHub schedule delays mean detection cannot guarantee a patch
 before every PC updates. The workflow never changes user settings, relaxes the

@@ -296,8 +296,8 @@ node scripts/cursor-schema-watch.mjs --app-root "$env:LOCALAPPDATA/Programs/curs
 ```
 
 결과는 `tmp/cursor-schema-watch`에 기록됩니다. 새 설치를 검토한 뒤
-`--write-baseline`을 추가하면 기준 목록을 명시적으로 갱신할 수 있지만,
-미지원 필드 경고를 없애거나 호환성을 승인하는 동작은 아닙니다.
+`--write-baseline`을 추가하면 기준 목록을 명시적으로 갱신할 수 있습니다.
+미지원 필드가 남으면 갱신을 거부하고 기존 기준 목록을 보존합니다.
 구조가 같다는 결과만으로 DB 상태나 백업·복원의 성공을 보장하지 않습니다.
 공개 배포 시점과 GitHub 실행 지연 때문에 모든 PC의 업데이트 전에 패치를
 보장할 수는 없습니다. 자동 설정 변경·파서 완화·확장 배포는 수행하지 않습니다.

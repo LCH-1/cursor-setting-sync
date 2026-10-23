@@ -3,6 +3,24 @@ import { promisify } from "node:util";
 
 const execFileAsync = promisify(execFile);
 
+export function recheckCursorProcessIds(
+  pids: readonly number[],
+  probe: (pid: number) => void,
+): number[] {
+  const remaining = new Map<number, boolean>();
+  return pids.filter(pid => {
+    if (!remaining.has(pid)) {
+      let presentOrUnknown = true;
+      try { probe(pid); }
+      catch (error) {
+        presentOrUnknown = !(error !== null && typeof error === "object" && "code" in error && error.code === "ESRCH");
+      }
+      remaining.set(pid, presentOrUnknown);
+    }
+    return remaining.get(pid)!;
+  });
+}
+
 export function survivingCursorProcessIds(
   pids: readonly number[],
   classification: string | null,

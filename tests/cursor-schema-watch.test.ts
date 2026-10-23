@@ -1,6 +1,7 @@
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
+import { tmpdir } from "node:os";
 import { describe, expect, it } from "vitest";
 import {
   compareCursorSchemas, CURSOR_MESSAGE_NAMES, extractCursorSchema,
@@ -49,14 +50,19 @@ function changedField(name: string, number: number, changes: Partial<CursorField
 }
 
 describe("Cursor schema preflight", () => {
+  it("pins a public inventory supported by the continuation parser", () => {
+    expect(findCursorSchemaGaps(baseline)).toEqual([]);
+  });
+
   it("accepts observed voice-call boolean flags but still rejects changed wire types", () => {
     const observed = structuredClone(baseline);
-    observed.messages[conversation]!.push(
+    observed.messages[conversation] = observed.messages[conversation]!.filter(field => field.no !== 46 && field.no !== 47);
+    observed.messages[conversation].push(
       { no: 46, name: "writes_voice_call_utterances", kind: "scalar", T: 8 },
       { no: 47, name: "voice_calls_read_utterances", kind: "scalar", T: 8, opt: true },
     );
     expect(findCursorSchemaGaps(observed).filter(gap => gap.message === conversation && [46, 47].includes(gap.field))).toEqual([]);
-    observed.messages[conversation]!.find(field => field.no === 46)!.T = 9;
+    observed.messages[conversation].find(field => field.no === 46)!.T = 9;
     expect(findCursorSchemaGaps(observed)).toContainEqual(expect.objectContaining({ message: conversation, field: 46, reason: "Wire type is not supported by the continuation parser" }));
   });
 
@@ -165,7 +171,7 @@ describe("Cursor schema preflight", () => {
 });
 
 describe("Cursor schema watch command", () => {
-  function run(snapshot: CursorSchemaSnapshot, broken = false) {
+  function run(snapshot: CursorSchemaSnapshot, broken = false, writeBaseline = false, externalOutput = false) {
     const parent = resolve("tmp");
     mkdirSync(parent, { recursive: true });
     const directory = mkdtempSync(join(parent, "cursor-watch-test-"));
@@ -175,8 +181,8 @@ describe("Cursor schema watch command", () => {
     writeFileSync(join(app, "out/vs/workbench/workbench.desktop.main.js"), broken ? "changed bundle layout" : bundleFor(snapshot));
     const baselinePath = join(directory, "baseline.json");
     writeFileSync(baselinePath, JSON.stringify(snapshot));
-    const outdir = join(directory, "reports");
-    const result = spawnSync(process.execPath, ["scripts/cursor-schema-watch.mjs", "--app-root", app, "--baseline", baselinePath, "--outdir", outdir],
+    const outdir = externalOutput ? mkdtempSync(join(tmpdir(), "cursor-watch-output-")) : join(directory, "reports");
+    const result = spawnSync(process.execPath, ["scripts/cursor-schema-watch.mjs", "--app-root", app, "--baseline", baselinePath, "--outdir", outdir, ...(writeBaseline ? ["--write-baseline"] : [])],
       { encoding: "utf8", timeout: 30_000, env: { ...process.env, GITHUB_STEP_SUMMARY: join(directory, "summary.md") } });
     expect(result.error).toBeUndefined();
     const report: unknown = JSON.parse(readFileSync(join(outdir, "installed/report.json"), "utf8"));
@@ -184,11 +190,28 @@ describe("Cursor schema watch command", () => {
   }
 
   it("writes a failing report for parser gaps while leaving the baseline untouched", () => {
-    const { result, report, summary, baselinePath } = run(baseline);
+    const unsupported = structuredClone(baseline);
+    unsupported.messages[conversation]!.push({ no: 99, name: "unknown_reference", kind: "scalar", T: 12 });
+    const { result, report, summary, baselinePath } = run(unsupported);
     expect(result.status).toBe(1);
     expect(report).toMatchObject({ outcome: "unsupported", changes: [] });
     expect(summary).toContain("unsupported parser fields:");
-    expect(readFileSync(baselinePath, "utf8")).toBe(JSON.stringify(baseline));
+    expect(readFileSync(baselinePath, "utf8")).toBe(JSON.stringify(unsupported));
+  }, 35_000);
+
+  it("refuses to approve an unsupported baseline even when explicitly requested", () => {
+    const unsupported = structuredClone(baseline);
+    unsupported.messages[conversation]!.push({ no: 99, name: "unknown_reference", kind: "scalar", T: 12 });
+    const { result, report, baselinePath } = run(unsupported, false, true);
+    expect(result.status).toBe(1);
+    expect(report).toMatchObject({ outcome: "inspection-failed", error: "Cannot approve a baseline with 1 unsupported continuation parser fields" });
+    expect(readFileSync(baselinePath, "utf8")).toBe(JSON.stringify(unsupported));
+  }, 35_000);
+
+  it("resolves inspection dependencies when reports are outside the repository", () => {
+    const { result, report } = run(baseline, false, false, true);
+    expect(result.status).toBe(0);
+    expect(report).toMatchObject({ outcome: "unchanged", unsupportedFields: [], changes: [] });
   }, 35_000);
 
   it("reports extraction failure instead of a passing empty comparison", () => {
