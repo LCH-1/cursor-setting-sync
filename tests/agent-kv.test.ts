@@ -9,6 +9,26 @@ import {
 import { sha256 } from "../src/protocol/canonical";
 
 describe("agentKv conversation graph", () => {
+  it.each([46, 47])("preserves continuation edges with Cursor 3.25 voice-call boolean field %i", async (field) => {
+    const leaf = Buffer.from("retained conversation content");
+    const id = sha256(leaf);
+    const serialized = state(Buffer.concat([bytesField(1, Buffer.from(id, "hex")), varint(BigInt(field * 8)), Buffer.from([1])]));
+    const result = await walkAgentKvReachability(serialized, lookupFrom(new Map([
+      [key(id), { status: "found", key: key(id), bytes: leaf }],
+    ])));
+    expect(result.complete).toBe(true);
+    expect(result.limitReasons).toEqual([]);
+    expect(result.blobs.map(blob => blob.id)).toEqual([id]);
+    expect(result.missing).toEqual([]);
+  });
+
+  it.each([46, 47, 48])("keeps unsupported length-delimited voice field %i blocked", async (field) => {
+    const result = await walkAgentKvReachability(state(bytesField(field, Buffer.alloc(32, 1))), async () => ({ status: "missing" }));
+    expect(result.complete).toBe(false);
+    expect(result.limitReasons).toContain("schema");
+    expect(result.roots).toEqual([]);
+  });
+
   it("streams every authenticated blob once and releases its bytes while following repeated schema routes", async () => {
     const leaf = Buffer.from("immutable leaf"); const leafId = sha256(leaf);
     const child = shellTurn({ commandId: leafId }); const childId = sha256(child);

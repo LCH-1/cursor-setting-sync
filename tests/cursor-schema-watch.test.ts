@@ -49,6 +49,17 @@ function changedField(name: string, number: number, changes: Partial<CursorField
 }
 
 describe("Cursor schema preflight", () => {
+  it("accepts observed voice-call boolean flags but still rejects changed wire types", () => {
+    const observed = structuredClone(baseline);
+    observed.messages[conversation]!.push(
+      { no: 46, name: "writes_voice_call_utterances", kind: "scalar", T: 8 },
+      { no: 47, name: "voice_calls_read_utterances", kind: "scalar", T: 8, opt: true },
+    );
+    expect(findCursorSchemaGaps(observed).filter(gap => gap.message === conversation && [46, 47].includes(gap.field))).toEqual([]);
+    observed.messages[conversation]!.find(field => field.no === 46)!.T = 9;
+    expect(findCursorSchemaGaps(observed)).toContainEqual(expect.objectContaining({ message: conversation, field: 46, reason: "Wire type is not supported by the continuation parser" }));
+  });
+
   it("extracts aliases, generated class descriptors and complete referenced enums without executing vendor code", () => {
     const empty = MONITORED_CURSOR_MESSAGES.filter(name => name !== conversation).map((name, i) => `r${i}=p.makeMessageType(${JSON.stringify(name)},()=>[])`).join(";");
     const source = `${empty};root=p.makeMessageType(${JSON.stringify(conversation)},()=>[{no:5,name:"token_details",kind:"message",T:alias},{no:10,name:"mode",kind:"enum",T:en}]);alias=other;other.typeName="fixture.Opaque";other.fields=p.newFieldList(()=>[{no:1,name:"value",kind:"scalar",T:9}]);en=p.makeEnum("fixture.Mode",[{no:0,name:"DEFAULT"},{no:1,name:"ACTIVE"}]);throw new Error("never execute");`;

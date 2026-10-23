@@ -790,6 +790,9 @@ const conversationStateFields: { [fieldNumber: number]: SchemaFieldRule } = {
   37: varintField(),
   38: lengthField(undefined, { repeated: true }),
   39: varintField(),
+  // Cursor 3.25 voice-call flags are booleans, not continuation blob edges.
+  46: varintField(),
+  47: varintField(),
 };
 
 const selectedContextFields = opaqueLengthFields([

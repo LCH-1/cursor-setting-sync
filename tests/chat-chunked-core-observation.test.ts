@@ -31,7 +31,7 @@ const MAX_PAYLOAD_BYTES = 8 * 1024 * 1024;
 const roots: string[] = [];
 
 afterEach(async () => {
-  for (const root of roots.splice(0)) await rm(root, { recursive: true, force: true });
+  for (const root of roots.splice(0)) await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
 });
 
 async function fixture(largeValues = false, sourceWorkspaceId: string | null = null) {
