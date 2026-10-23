@@ -15,6 +15,7 @@ import { captureChunkedChat, chunkedChatMetadata, parseChunkedChat } from "../sr
 import { applyGlobalDatabaseChanges } from "../src/helper/database";
 import { __testing as helperMainTesting, markAppliedProjections, prepareChanges } from "../src/helper/main";
 import { revalidateAppliedChunkedContinuations } from "../src/helper/chatContinuationVerification";
+import { readPortableChatSnapshotBounded } from "../src/chat/repair";
 import { CursorReopenedError } from "../src/helper/resourceApply";
 import type { HelperChange, HelperRequest } from "../src/helper/types";
 import type { CursorPaths } from "../src/platform/paths";
@@ -138,6 +139,43 @@ async function verifiedFinalGuardCount(f: Awaited<ReturnType<typeof fixture>>, c
 }
 
 describe("chunked exact-core observations", () => {
+  it("republishes a complete local graph when an incoming incomplete tip has the same legacy core", async () => {
+    const f = await fixture();
+    const database = new DatabaseSync(f.request.paths.globalDatabase, { readOnly: true });
+    let legacyContent: Buffer;
+    try {
+      const read = readPortableChatSnapshotBounded(database, COMPOSER, 128 * 1024 * 1024);
+      expect(read.status).toBe("known");
+      if (read.status !== "known") throw new Error("The complete local core must be readable");
+      legacyContent = canonicalBytes(read.snapshot);
+    } finally { database.close(); }
+    const legacySnapshot = { ...f.baseline, content: legacyContent, semanticHash: sha256(legacyContent),
+      metadata: { ...f.baseline.metadata, chatSnapshotSchemaVersion: 1 } };
+    await f.repository.publish([legacySnapshot], []);
+    new EventReconciler().reconcile(await f.repository.listEvents(), f.repository.state, null);
+    await acknowledgeObservedLocalChats(f.repository, [legacySnapshot]);
+    const legacyProjection = structuredClone(f.repository.state.projections[RESOURCE]);
+    const peer = await SyncRepository.open(f.repository.root, join(f.request.storageRoot, "incomplete-peer"),
+      PASSPHRASE, MAX_PAYLOAD_BYTES, f.original.producer!);
+    new EventReconciler().reconcile(await peer.listEvents(), peer.state, null);
+    const incomplete = { ...f.manifest, parts: f.manifest.parts.filter(part => part.kind === "core"),
+      agentKvBlobCount: 0, agentKvMissingCount: 1, continuationComplete: false };
+    const partialContent = canonicalBytes(incomplete);
+    await peer.publish([{ ...f.baseline, content: partialContent, semanticHash: sha256(partialContent), metadata: chunkedChatMetadata(incomplete) }], []);
+    new EventReconciler().reconcile(await f.repository.listEvents(), f.repository.state, null);
+    expect(f.repository.state.projections[RESOURCE]).toEqual(legacyProjection);
+    const recovered = await forcedAdapter(f).scan(f.repository.state.projections);
+    expect(recovered.warnings).toEqual([]);
+    expect(recovered.snapshots).toHaveLength(1);
+    expect(parseChunkedChat(recovered.snapshots[0]!.content).continuationComplete).toBe(true);
+    expect(parseChunkedChat(recovered.snapshots[0]!.content).agentKvBlobCount).toBe(1);
+    expect(parseChunkedChat(recovered.snapshots[0]!.content).chatCoreHash).toBe(f.manifest.chatCoreHash);
+    await f.repository.publish(recovered.snapshots, []);
+    new EventReconciler().reconcile(await f.repository.listEvents(), f.repository.state, null);
+    await acknowledgeObservedLocalChats(f.repository, recovered.snapshots);
+    expect((await forcedAdapter(f).scan(f.repository.state.projections)).snapshots).toEqual([]);
+  }, 20_000);
+
   it.each([false, true])("preserves an authenticated full source through final export and restores the incoming full graph (byte-chunked: %s)", async largeValues => {
     const f = await fixture(largeValues);
     const peer = await SyncRepository.open(f.repository.root, join(f.request.storageRoot, "peer"),

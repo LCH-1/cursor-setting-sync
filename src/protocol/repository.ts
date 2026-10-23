@@ -3112,6 +3112,13 @@ export class SyncRepository {
     return { path, fileName, eventHash: actualHash, stored, manifest };
   }
 
+  hasCurrentCompleteChunkedChat(resourceId: string, versionId: string | null): boolean {
+    return (this.state.tips[resourceId] ?? []).some(tip =>
+      tip.versionId === versionId && tip.kind === "chat" && tip.operation === "put" &&
+      tip.metadata?.chatSnapshotSchemaVersion === 3 && tip.metadata.continuationComplete === true &&
+      tip.metadata.agentKvMissingCount === 0);
+  }
+
   async writeChatChunk(content: Buffer): Promise<ObjectReference> {
     if (content.byteLength > Math.min(CHAT_CHUNK_BYTES, this.maxPayloadBytes)) {
       throw new Error("Chat chunk exceeds the bounded payload limit.");

@@ -35,6 +35,25 @@ async function reason(state: Buffer, options: { targetSchema?: string; source?: 
 }
 
 describe("actual cross-version chat data compatibility", () => {
+  it.each([46, 47])("accepts persisted voice boolean %i only when the installed definition is known", async no => {
+    const installed = structuredClone(decodeCursorDataSchema(legacy["3.24.9"]));
+    installed.messages[conversation]!.push(no === 46
+      ? { no, name: "writes_voice_call_utterances", kind: "scalar", T: 8 }
+      : { no, name: "voice_calls_read_utterances", kind: "scalar", T: 8, opt: true });
+    const leaf = Buffer.from("authenticated existing continuation");
+    for (const flag of [0, 1]) {
+      const state = Buffer.concat([bytesField(1, Buffer.from(sha256(leaf), "hex")), varint(no * 8), varint(flag)]);
+      expect(await reason(state, { targetSchema: encodeCursorDataSchema(installed), blobs: [leaf] })).toBeNull();
+    }
+    expect(await reason(Buffer.concat([varint(no * 8), varint(2)]), { targetSchema: encodeCursorDataSchema(installed) })).toContain(`${conversation}#${no}`);
+    expect(await reason(bytesField(no, Buffer.alloc(32)), { targetSchema: encodeCursorDataSchema(installed) })).toContain(`${conversation}#${no}`);
+    const conflictingSource = structuredClone(decodeCursorDataSchema(legacy["3.24.9"]));
+    conflictingSource.messages[conversation]!.push({ no, name: "old_numeric_meaning", kind: "scalar", T: 5 });
+    expect(await reason(Buffer.concat([varint(no * 8), varint(1)]), { source: { ...producer, cursorDataSchema: encodeCursorDataSchema(conflictingSource) }, targetSchema: encodeCursorDataSchema(installed) })).toContain(`${conversation}#${no}`);
+    installed.messages[conversation]!.find(field => field.no === no)!.name = "different_meaning";
+    expect(await reason(Buffer.concat([varint(no * 8), varint(1)]), { targetSchema: encodeCursorDataSchema(installed) })).toContain(`${conversation}#${no}`);
+  });
+
   it("rechecks compatibility failures from the offline helper without retrying corruption or exclusions", () => {
     expect(isVersionCompatibilityBlock(`${APPLY_FAILURE_BLOCK_PREFIX}: The installed Cursor cannot read field. Run apply to retry.`)).toBe(true);
     expect(isVersionCompatibilityBlock(`${APPLY_FAILURE_BLOCK_PREFIX}: Cross-version chat compatibility cannot be verified`)).toBe(true);

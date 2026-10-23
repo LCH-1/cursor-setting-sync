@@ -10,9 +10,10 @@ import { verifyPortableChatContinuationClosure } from "./continuationClosure";
 import { APPLY_FAILURE_BLOCK_PREFIX } from "../constants";
 import { sha256 } from "../protocol/canonical";
 export type ChatCompatibilityTarget = Pick<CompatibilityReport, "cursorVersion" | "vscodeVersion" | "extensionVersion" | "cursorDataSchema">;
+const COMPATIBILITY_RULES_VERSION = "voice-call-booleans-v1";
 
 export function chatCompatibilityTargetFingerprint(local: ChatCompatibilityTarget): string {
-  return sha256(JSON.stringify([local.cursorVersion, local.vscodeVersion, local.extensionVersion, local.cursorDataSchema ?? null]));
+  return sha256(JSON.stringify([COMPATIBILITY_RULES_VERSION, local.cursorVersion, local.vscodeVersion, local.extensionVersion, local.cursorDataSchema ?? null]));
 }
 
 export function isVersionCompatibilityBlock(reason: string): boolean {
@@ -43,6 +44,14 @@ function canonical(value: unknown): string {
   if (Array.isArray(value)) return `[${value.map(canonical).join(",")}]`;
   if (value !== null && typeof value === "object") return `{${Object.entries(value).sort(([a], [b]) => a.localeCompare(b)).map(([k, v]) => `${JSON.stringify(k)}:${canonical(v)}`).join(",")}}`;
   return JSON.stringify(value);
+}
+
+function isPersistedVoiceBoolean(name: string, no: number, target: CursorField | undefined, wire: number, payload: Uint8Array | undefined, value: bigint | undefined): boolean {
+  if (name !== CURSOR_MESSAGE_NAMES["conversation-state"] || target === undefined || wire !== 0 || payload !== undefined || (value !== 0n && value !== 1n)) return false;
+  // Backend-written flags can precede the sender's descriptor; they contain no blob edges.
+  const expected = no === 46 ? { no, name: "writes_voice_call_utterances", kind: "scalar", T: 8 }
+    : no === 47 ? { no, name: "voice_calls_read_utterances", kind: "scalar", T: 8, opt: true } : undefined;
+  return expected !== undefined && canonical(target) === canonical(expected);
 }
 
 export function chatCompatibilityFieldObserver(producer: EventProducer, local: Pick<CompatibilityReport, "cursorVersion" | "cursorDataSchema">): { onField: NonNullable<AgentKvWalkOptions["onField"]>; reason: () => string | null } {
@@ -147,6 +156,7 @@ export function chatCompatibilityFieldObserver(producer: EventProducer, local: P
       const key = `${name}#${no}`;
       if (failure !== null) return;
       const a: CursorField | undefined = source.messages[name]?.find(f => f.no === no), b = target.messages[name]?.find(f => f.no === no);
+      if (a === undefined && isPersistedVoiceBoolean(name, no, b, wire, payload, value)) return;
       if (!checked.has(key)) {
         if (a === undefined || b === undefined || canonical(a) !== canonical(b)) { failure = `The installed Cursor cannot read ${key} with the source field definition`; return; }
         checked.add(key);

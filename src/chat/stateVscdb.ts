@@ -2756,8 +2756,10 @@ async function captureChat(
       database.exec("COMMIT");
       const headerFingerprint = portableHeaderFingerprint(header);
       if (projection?.kind === "chat" &&
-          (manifest.continuationComplete ||
-            (typeof projection.versionId === "string" && projection.versionId.length > 0)) &&
+          ((manifest.continuationComplete &&
+            chunkStore!.hasCurrentCompleteChunkedChat?.(resourceId, projection.versionId) === true) ||
+            (!manifest.continuationComplete &&
+            typeof projection.versionId === "string" && projection.versionId.length > 0)) &&
           projection.requiresAgentKvRecapture !== true &&
           projection.sourceBubbleCount === manifest.bubbleCount &&
           projection.sourceChatCoreHash === manifest.chatCoreHash &&
@@ -2775,7 +2777,8 @@ async function captureChat(
     }
     if (chunkStore !== undefined && !forceCapture && projection?.requiresAgentKvRecapture !== true &&
         projection?.sourceTimestamp === header.lastUpdatedAt && projection.sourceBubbleCount === boundedBubbleCount &&
-        projection.sourceBubbleCount > MAX_CHAT_CORE_METADATA_ROWS) {
+        projection.sourceBubbleCount > MAX_CHAT_CORE_METADATA_ROWS &&
+        chunkStore.hasCurrentCompleteChunkedChat?.(resourceId, projection.versionId) === true) {
       resolveInitialGraphPriority(agentKvBudget, resourceId);
       database.exec("COMMIT");
       return { kind: "unchanged" };

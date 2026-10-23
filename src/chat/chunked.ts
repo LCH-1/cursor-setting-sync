@@ -19,6 +19,7 @@ const ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const HASH = /^[a-f0-9]{64}$/;
 
 export interface ChatChunkStore {
+  hasCurrentCompleteChunkedChat?(resourceId: string, versionId: string | null): boolean;
   writeChatChunk(content: Buffer): Promise<ObjectReference>;
   readObject(reference: ObjectReference): Promise<Buffer>;
   readonly maxPayloadBytes: number;
