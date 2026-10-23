@@ -341,7 +341,10 @@ async function runHelper(f: Fixture): Promise<HelperResult> {
 function createConsumer(f: Fixture) {
   const registry = new StandingWarningRegistry(60 * 60_000);
   const status = { log: vi.fn(), setStatus: vi.fn() };
+  const stored = new Map<string, unknown>();
   const manager = Object.assign(Object.create(SyncManager.prototype) as object, {
+    context: { globalState: { get: (key: string) => stored.get(key),
+      update: async (key: string, value: unknown) => { stored.set(key, value); } } },
     paths: { extensionStorage: f.request.storageRoot }, warnings: registry, status, repository: f.repository,
     compatibility: { compatible: true }, configuration: { enabled: true }, disposed: false, helperFailure: null,
     recordHelperBackups: vi.fn().mockResolvedValue(undefined), reportAbandonedHelpers: vi.fn().mockResolvedValue(undefined),

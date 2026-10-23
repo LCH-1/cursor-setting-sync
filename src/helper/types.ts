@@ -6,6 +6,7 @@ import type {
 } from "../types";
 import type { CursorPaths } from "../platform/paths";
 import type { DatabaseContract } from "./database";
+import type { RuntimeCursorSchemaReport } from "../monitor/runtimeSchema";
 
 export interface HelperChange {
   eventHash: string;
@@ -95,6 +96,7 @@ export interface HelperBackup {
 }
 
 export interface HelperResult {
+  runtimeCursorSchema?: RuntimeCursorSchemaReport;
   requestId: string;
   /**
    * Which request produced this result; absent on results written before

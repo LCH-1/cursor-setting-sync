@@ -23,6 +23,7 @@ import { buildChatTipEnrichmentCandidateIndex } from "../src/chat/enrichment";
 import { extractCursorSchema, findCursorSchemaGaps, validateCursorSnapshot, type CursorSchemaSnapshot } from "../src/monitor/cursorSchema";
 import { APPLY_FAILURE_BLOCK_PREFIX, OBJECT_EXTENSION, RESTART_TO_APPLY_TITLE } from "../src/constants";
 import { finalChatScanFailureDetail } from "../src/sync/chatVerificationPolicy";
+import { parseRuntimeCursorSchemaReport } from "../src/monitor/runtimeSchema";
 
 /**
  * Drives the built `dist/helper.js` the way the extension does - a request file
@@ -1313,9 +1314,11 @@ async function runHelper(fixture: Fixture): Promise<HelperResult> {
       `${Buffer.from(fixture.repository.masterKey).toString("base64")}\n`,
     );
   });
-  return readJsonFile<HelperResult>(
+  const result = await readJsonFile<HelperResult>(
     join(fixture.request.storageRoot, `helper-result-${fixture.request.requestId}.json`),
   );
+  expect(parseRuntimeCursorSchemaReport(result.runtimeCursorSchema)).not.toBeNull();
+  return result;
 }
 
 /** A helper that failed still reports; only a crash without a result is fatal. */

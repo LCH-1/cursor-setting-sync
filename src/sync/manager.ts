@@ -11,6 +11,7 @@ import {
 } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { collectOfflineApplyDiagnostics } from "../helper/diagnostics";
+import { parseStoredRuntimeCursorSchemaReport, runtimeCursorSchemaMonitor } from "../monitor/runtimeSchema";
 import * as vscode from "vscode";
 import { canInspectChatCompatibility, crossVersionChatBlockReason, requiresCrossVersionInspection, isVersionCompatibilityBlock, chatCompatibilityTargetFingerprint } from "../chat/dataCompatibility";
 import {
@@ -341,6 +342,7 @@ import {
 } from "./resourcePolicy";
 
 const LAST_HELPER_BACKUPS_KEY = "lastHelperBackups";
+const LAST_RUNTIME_CURSOR_SCHEMA_KEY = "lastRuntimeCursorSchema";
 const ALWAYS_RELEVANT_FINALIZER = (): boolean => true;
 const LIVE_APPLY_PAYLOAD_BLOCK_PREFIX =
   "This resource exceeds the live apply memory limit";
@@ -4856,6 +4858,10 @@ export class SyncManager implements vscode.Disposable {
     const offlineApply = await collectOfflineApplyDiagnostics(this.paths.extensionStorage, this.backgroundCoordinator.active);
     const repository = this.repository;
     const snapshot: DiagnosticSnapshot = {
+      runtimeCursorSchema: {
+        currentSession: runtimeCursorSchemaMonitor.report(this.compatibility),
+        previousHelper: parseStoredRuntimeCursorSchemaReport(this.context.globalState.get<unknown>(LAST_RUNTIME_CURSOR_SCHEMA_KEY)),
+      },
       generatedAt: new Date().toISOString(),
       compatibility: this.compatibility,
       configured: repository !== null,
@@ -8281,6 +8287,14 @@ export class SyncManager implements vscode.Disposable {
         );
         await rm(claimedPath, { force: true });
         continue;
+      }
+      const runtimeSchema = parseStoredRuntimeCursorSchemaReport({ completedAt: result.completedAt, report: result.runtimeCursorSchema });
+      if (runtimeSchema !== null) {
+        const previous = parseStoredRuntimeCursorSchemaReport(this.context.globalState.get<unknown>(LAST_RUNTIME_CURSOR_SCHEMA_KEY));
+        if (previous === null || (runtimeSchema.report.sampledFieldCount > 0 && runtimeSchema.completedAt > previous.completedAt)) {
+          try { await this.context.globalState.update(LAST_RUNTIME_CURSOR_SCHEMA_KEY, runtimeSchema); }
+          catch { this.status.log("Runtime Cursor schema diagnostics could not be persisted; processing the helper result continues."); }
+        }
       }
       if (result.mode === "verify-live") {
         this.status.log(result.success

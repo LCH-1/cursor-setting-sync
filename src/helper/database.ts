@@ -1134,9 +1134,7 @@ function applyPreparedChanges(
         throw error;
       }
       outcome = {
-        status: error instanceof AutomaticChatRepairApplyError
-          ? "failed"
-          : "skipped",
+        status: "failed",
         reason: error instanceof Error ? error.message : String(error),
       };
     }

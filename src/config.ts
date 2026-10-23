@@ -66,12 +66,15 @@ export class ExtensionConfiguration {
   }
 
   get pollIntervalSeconds(): number {
-    return setting<number>("pollIntervalSeconds", DEFAULT_POLL_INTERVAL_SECONDS);
+    return boundedPollInterval(
+      setting<unknown>("pollIntervalSeconds", DEFAULT_POLL_INTERVAL_SECONDS),
+      DEFAULT_POLL_INTERVAL_SECONDS,
+    );
   }
 
   get chatPollIntervalSeconds(): number {
-    return setting<number>(
-      "chatPollIntervalSeconds",
+    return boundedPollInterval(
+      setting<unknown>("chatPollIntervalSeconds", DEFAULT_CHAT_POLL_INTERVAL_SECONDS),
       DEFAULT_CHAT_POLL_INTERVAL_SECONDS,
     );
   }
@@ -221,6 +224,12 @@ export class ExtensionConfiguration {
     await this.context.globalState.update(REPOSITORY_ID_KEY, undefined);
     await this.context.globalState.update(WORKSPACE_MAPPINGS_KEY, undefined);
   }
+}
+
+function boundedPollInterval(value: unknown, fallback: number): number {
+  return typeof value === "number" && Number.isFinite(value)
+    ? Math.max(10, Math.min(3600, value))
+    : fallback;
 }
 
 function stringArray(value: unknown): string[] {

@@ -248,6 +248,10 @@ export class SyncCycleQueue {
     }
     this.drain = this.drainQueue().finally(() => {
       this.drain = null;
+      if (this.pendingScopes.size > 0) {
+        this.startDrain();
+        return this.drain;
+      }
     });
     // Nothing awaits the drain itself, so an escape from it would be an
     // unhandled rejection: every outcome reaches callers through a cycle
@@ -291,6 +295,9 @@ export class SyncCycleQueue {
         // the next timer.
         await this.options.runMaintenance();
       } while (this.pendingScopes.size > 0);
+    } catch (error) {
+      escaped = error;
+      throw error;
     } finally {
       // On the normal path this is empty: a waiter is pushed in the same tick
       // as its scope, so anything left here would have kept the loop going. A
@@ -303,6 +310,8 @@ export class SyncCycleQueue {
       // reachable as the cause.
       const stranded = this.waiters.splice(0);
       this.pendingAutomaticWaiter = null;
+      this.pendingScopes.clear();
+      this.pendingManual = false;
       settle(
         stranded,
         new Error("The synchronization cycle ended before this request ran.", {

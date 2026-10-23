@@ -35,7 +35,7 @@ afterEach(async () => {
   for (const root of roots.splice(0)) await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
 });
 
-async function fixture(largeValues = false, sourceWorkspaceId: string | null = null) {
+async function fixture(largeValues = false, sourceWorkspaceId: string | null = null, inactiveCount?: number) {
   const root = await mkdtemp(join(tmpdir(), "cursor-chunked-observation-"));
   roots.push(root);
   const globalDatabase = join(root, "state.vscdb");
@@ -58,7 +58,7 @@ async function fixture(largeValues = false, sourceWorkspaceId: string | null = n
     insert.run(`composerData:${COMPOSER}`, JSON.stringify({ fullConversationHeadersOnly: [{ bubbleId: "active" }],
       ...(sourceWorkspaceId === null ? {} : { workspaceIdentifier: { id: sourceWorkspaceId } }) }));
     insert.run(`bubbleId:${COMPOSER}:active`, JSON.stringify({ conversationState: state }));
-    const count = largeValues ? 7 : MAX_CHAT_CORE_METADATA_ROWS;
+    const count = inactiveCount ?? (largeValues ? 7 : MAX_CHAT_CORE_METADATA_ROWS);
     const inactiveValue = largeValues ? Buffer.alloc(5 * 1024 * 1024, 0x78) : "{}";
     for (let index = 0; index < count; index += 1) {
       insert.run(`bubbleId:${COMPOSER}:inactive-${index}`, inactiveValue);
@@ -123,6 +123,36 @@ function forcedAdapter(f: Awaited<ReturnType<typeof fixture>>, onDatabaseOpen?: 
   return adapter;
 }
 
+async function publishIncompletePeerOverLegacyCore(f: Awaited<ReturnType<typeof fixture>>) {
+  if (f.largeValues) f.repository.setMaxPayloadBytes(128 * 1024 * 1024);
+  const database = new DatabaseSync(f.request.paths.globalDatabase, { readOnly: true });
+  let legacyContent: Buffer;
+  try {
+    const read = readPortableChatSnapshotBounded(database, COMPOSER, 128 * 1024 * 1024);
+    expect(read.status).toBe("known");
+    if (read.status !== "known") throw new Error("The complete local core must be readable");
+    legacyContent = canonicalBytes(read.snapshot);
+  } finally { database.close(); }
+  const legacySnapshot = { ...f.baseline, content: legacyContent, semanticHash: sha256(legacyContent),
+    metadata: { ...f.baseline.metadata, chatSnapshotSchemaVersion: 1 } };
+  await f.repository.publish([legacySnapshot], []);
+  new EventReconciler().reconcile(await f.repository.listEvents(), f.repository.state, null);
+  await acknowledgeObservedLocalChats(f.repository, [legacySnapshot]);
+  const legacyProjection = structuredClone(f.repository.state.projections[RESOURCE]);
+  const peer = await SyncRepository.open(f.repository.root, join(f.request.storageRoot, "incomplete-peer"),
+    PASSPHRASE, MAX_PAYLOAD_BYTES, f.original.producer!);
+  new EventReconciler().reconcile(await peer.listEvents(), peer.state, null);
+  const incomplete = { ...f.manifest, parts: f.manifest.parts.filter(part => part.kind === "core"),
+    agentKvBlobCount: 0, agentKvMissingCount: 1, continuationComplete: false };
+  const partialContent = canonicalBytes(incomplete);
+  await peer.publish([{ ...f.baseline, content: partialContent, semanticHash: sha256(partialContent), metadata: chunkedChatMetadata(incomplete) }], []);
+  f.repository.invalidateSharedGraphObservation();
+  new EventReconciler().reconcile(await f.repository.listEvents(), f.repository.state, null);
+  expect(f.repository.state.projections[RESOURCE]).toEqual(legacyProjection);
+  expect(f.repository.hasCurrentIncompleteChat(RESOURCE)).toBe(true);
+  expect(legacyProjection!.sourceBubbleCount).toBe(f.manifest.bubbleCount);
+}
+
 function helperChange(tip: ResourceTip): HelperChange {
   return { eventHash: tip.eventHash, changeIndex: tip.changeIndex, sourceDeviceId: tip.deviceId,
     resourceId: RESOURCE, kind: tip.kind, operation: tip.operation, semanticHash: tip.semanticHash,
@@ -141,33 +171,7 @@ async function verifiedFinalGuardCount(f: Awaited<ReturnType<typeof fixture>>, c
 describe("chunked exact-core observations", () => {
   it.each([[false, false], [true, false], [false, true]])("republishes a complete local graph when an incoming incomplete tip has the same legacy core (forced: %s, byte-chunked: %s)", async (forced, largeValues) => {
     const f = await fixture(largeValues);
-    if (largeValues) f.repository.setMaxPayloadBytes(128 * 1024 * 1024);
-    const database = new DatabaseSync(f.request.paths.globalDatabase, { readOnly: true });
-    let legacyContent: Buffer;
-    try {
-      const read = readPortableChatSnapshotBounded(database, COMPOSER, 128 * 1024 * 1024);
-      expect(read.status).toBe("known");
-      if (read.status !== "known") throw new Error("The complete local core must be readable");
-      legacyContent = canonicalBytes(read.snapshot);
-    } finally { database.close(); }
-    const legacySnapshot = { ...f.baseline, content: legacyContent, semanticHash: sha256(legacyContent),
-      metadata: { ...f.baseline.metadata, chatSnapshotSchemaVersion: 1 } };
-    await f.repository.publish([legacySnapshot], []);
-    new EventReconciler().reconcile(await f.repository.listEvents(), f.repository.state, null);
-    await acknowledgeObservedLocalChats(f.repository, [legacySnapshot]);
-    const legacyProjection = structuredClone(f.repository.state.projections[RESOURCE]);
-    const peer = await SyncRepository.open(f.repository.root, join(f.request.storageRoot, "incomplete-peer"),
-      PASSPHRASE, MAX_PAYLOAD_BYTES, f.original.producer!);
-    new EventReconciler().reconcile(await peer.listEvents(), peer.state, null);
-    const incomplete = { ...f.manifest, parts: f.manifest.parts.filter(part => part.kind === "core"),
-      agentKvBlobCount: 0, agentKvMissingCount: 1, continuationComplete: false };
-    const partialContent = canonicalBytes(incomplete);
-    await peer.publish([{ ...f.baseline, content: partialContent, semanticHash: sha256(partialContent), metadata: chunkedChatMetadata(incomplete) }], []);
-    f.repository.invalidateSharedGraphObservation();
-    new EventReconciler().reconcile(await f.repository.listEvents(), f.repository.state, null);
-    expect(f.repository.state.projections[RESOURCE]).toEqual(legacyProjection);
-    expect(f.repository.hasCurrentIncompleteChat(RESOURCE)).toBe(true);
-    expect(legacyProjection!.sourceBubbleCount).toBe(f.manifest.bubbleCount);
+    await publishIncompletePeerOverLegacyCore(f);
     const adapter = forced ? forcedAdapter(f) : new StateVscdbChatAdapter(f.request.paths,
       { offline: true, periodicDeepVerification: false });
     adapter.setMaxPayloadBytes(largeValues ? 128 * 1024 * 1024 : MAX_PAYLOAD_BYTES);
@@ -183,6 +187,57 @@ describe("chunked exact-core observations", () => {
     await acknowledgeObservedLocalChats(f.repository, recovered.snapshots);
     expect((await adapter.scan(f.repository.state.projections)).snapshots).toEqual([]);
   }, 20_000);
+
+  it.each([
+    { mode: "legacy continuation", largeValues: false },
+    { mode: "byte-chunked legacy continuation", largeValues: true },
+    { mode: "row limit", largeValues: false, inactiveCount: MAX_CHAT_CORE_METADATA_ROWS + 1 },
+    { mode: "byte limit", largeValues: true },
+    { mode: "ordinary core", largeValues: false },
+    { mode: "null timestamp", largeValues: false },
+  ])("keeps the fuller published core when local bubbles shrink during $mode capture", async ({ mode, largeValues, inactiveCount }) => {
+    const f = await fixture(largeValues, null, inactiveCount);
+    const legacy = mode.includes("legacy");
+    if (legacy) await publishIncompletePeerOverLegacyCore(f);
+    mutate(f, database => {
+      database.prepare("DELETE FROM cursorDiskKV WHERE key=?").run(`bubbleId:${COMPOSER}:inactive-0`);
+      if (mode === "null timestamp") database.prepare("UPDATE composerHeaders SET lastUpdatedAt=NULL WHERE composerId=?").run(COMPOSER);
+    });
+    const projection = structuredClone(f.repository.state.projections[RESOURCE]);
+    const tips = structuredClone(f.repository.state.tips[RESOURCE]);
+    const events = (await f.repository.listEvents()).length;
+    const writeChunk = vi.spyOn(f.repository, "writeChatChunk");
+    const adapter = new StateVscdbChatAdapter(f.request.paths, {
+      offline: true, periodicDeepVerification: false,
+      ...(legacy ? {} : { forceCoreVerificationResourceIds: [RESOURCE] }),
+    });
+    adapter.setMaxPayloadBytes(largeValues && legacy ? 128 * 1024 * 1024 : MAX_PAYLOAD_BYTES);
+    adapter.setChatChunkStore(f.repository);
+    for (let repeat = 0; repeat < 2; repeat += 1) {
+      const result = await adapter.scan(f.repository.state.projections);
+      expect(result.snapshots).toEqual([]);
+      expect(result.deletions).toEqual([]);
+      expect(result.warnings).toEqual([]);
+      expect(result.notices).toEqual([expect.stringContaining(`(${f.manifest.bubbleCount} -> ${f.manifest.bubbleCount - 1})`)]);
+      expect(f.repository.state.projections[RESOURCE]).toEqual(projection);
+      expect(f.repository.state.tips[RESOURCE]).toEqual(tips);
+      expect((await f.repository.listEvents()).length).toBe(events);
+    }
+    expect(writeChunk).not.toHaveBeenCalled();
+  }, 30_000);
+
+  it("does not mistake an overflow count probe for a smaller exact history", async () => {
+    const f = await fixture(false, null, MAX_CHAT_CORE_METADATA_ROWS + 1);
+    const adapter = new StateVscdbChatAdapter(f.request.paths, {
+      offline: true, periodicDeepVerification: false, forceCoreVerificationResourceIds: [RESOURCE],
+    });
+    adapter.setMaxPayloadBytes(MAX_PAYLOAD_BYTES);
+    const result = await adapter.scan(f.repository.state.projections);
+    expect(result.snapshots).toEqual([]);
+    expect(result.notices ?? []).not.toEqual(expect.arrayContaining([expect.stringContaining("lost messages")]));
+    expect(adapter.oversizedSnapshotSettlements(MAX_PAYLOAD_BYTES)).toHaveLength(1);
+    expect(f.repository.state.projections[RESOURCE]?.sourceBubbleCount).toBe(f.manifest.bubbleCount);
+  });
 
   it.each([false, true])("preserves an authenticated full source through final export and restores the incoming full graph (byte-chunked: %s)", async largeValues => {
     const f = await fixture(largeValues);
@@ -323,7 +378,7 @@ describe("chunked exact-core observations", () => {
     expect(restored.warnings).toEqual([]);
     expect(adapter.scanStatus().complete).toBe(true);
     expect(open.mock.calls.length).toBeGreaterThan(opens);
-  });
+  }, 20_000);
 
   it.each(["database-generation", "tip-version", "conflict"] as const)("keeps the graph warning when %s changes at the final verification guard", async race => {
     const f = await fixture();

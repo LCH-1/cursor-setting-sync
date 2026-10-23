@@ -116,6 +116,162 @@ describe("the shared chat merge and latest policy", () => {
     expect(new EventReconciler().reconcile(await repository.listEvents(), repository.state, null).conflicts).toEqual([]);
   });
 
+  it.each(["mixed", "history", "all-failed", "tampered"] as const)(
+    "reports only unresolved chunked continuation failures (%s)", async mode => {
+    const repository = await fixture();
+    const blob = Buffer.alloc(0);
+    const good = mode === "all-failed" ? null : await publishChunkedGraph(repository, [blob], "good older source");
+    await publishChunkedGraph(repository, [], "newer source without the required root");
+    const latest = legacyChat("latest retained core", [sha256(blob)]);
+    const latestTip = await publish(repository, latest);
+    const current = await conflict(repository);
+    let tip = latestTip;
+    if (mode === "history") tip = await historicalLatest(repository, latest, latestTip,
+      repository.state.tips[resourceId]!.map(item => item.versionId));
+    if (mode === "tampered") {
+      const read = repository.readObject.bind(repository);
+      vi.spyOn(repository, "readObject").mockImplementation(reference =>
+        good!.manifest.parts.some(part => part.payload.objectId === reference.objectId)
+          ? Promise.resolve(Buffer.from("tampered source")) : read(reference));
+    }
+    const before = repository.state.tips[resourceId]!.map(item => item.versionId);
+    const warnings: string[] = [];
+    const result = mode === "history"
+      ? await prepareHistoricalChunkedContinuationRecovery(repository, resourceId, tip,
+        { ...options, onWarning: warning => warnings.push(warning) })
+      : await prepareChatConflictResolution(repository, current,
+        { ...options, onWarning: warning => warnings.push(warning) });
+    if (mode === "all-failed" || mode === "tampered") {
+      expect(result).toBeNull();
+      expect(warnings.length).toBeGreaterThan(0);
+      expect(repository.state.tips[resourceId]!.map(item => item.versionId)).toEqual(before);
+      return;
+    }
+    expect(warnings).toEqual([]);
+    const manifest = parseChunkedChat(result!.content);
+    expect(manifest).toMatchObject({ continuationComplete: true, agentKvBlobCount: 1,
+      agentKvMissingCount: 0, chatCoreHash: portableChatCoreHash(latest) });
+    const staged = await stageChunkedChat(repository, manifest);
+    try { expect(stagedRow(staged.database, latest.bubbles[0]!.key)).toEqual(latest.bubbles[0]); }
+    finally { await staged.dispose(); }
+  });
+
+  it.each([[1, "mixed"], [2, "mixed"], [1, "history"], [2, "history"], [1, "tampered"]] as const)(
+    "combines independently verified v3 roots without changing the latest v%i core (%s)", async (schemaVersion, mode) => {
+    const repository = await fixture();
+    const blobs = [Buffer.alloc(0), Buffer.from([10, 0])];
+    const first = await publishChunkedGraph(repository, [blobs[0]!], "first source");
+    await publishChunkedGraph(repository, [blobs[1]!], "second source");
+    const legacy = legacyChat("latest reply and title", blobs.map(blob => sha256(blob)));
+    const latest: PortableChatSnapshot = schemaVersion === 1 ? legacy : { ...legacy, schemaVersion: 2,
+      agentKv: { blobs: [], referencedIds: blobs.map(blob => sha256(blob)).sort(), missingIds: blobs.map(blob => sha256(blob)).sort() } };
+    const latestTip = await publish(repository, latest);
+    const current = await conflict(repository);
+    let tip = latestTip;
+    if (mode === "history") tip = await historicalLatest(repository, latest, latestTip,
+      repository.state.tips[resourceId]!.map(item => item.versionId));
+    if (mode === "tampered") {
+      const read = repository.readObject.bind(repository);
+      vi.spyOn(repository, "readObject").mockImplementation(reference =>
+        first.manifest.parts.some(part => part.payload.objectId === reference.objectId)
+          ? Promise.resolve(Buffer.from("tampered required source")) : read(reference));
+    }
+    const before = repository.state.tips[resourceId]!.map(item => item.versionId);
+    const warnings: string[] = [];
+    const result = mode === "history"
+      ? await prepareHistoricalChunkedContinuationRecovery(repository, resourceId, tip,
+        { ...options, onWarning: warning => warnings.push(warning) })
+      : await prepareChatConflictResolution(repository, current,
+        { ...options, onWarning: warning => warnings.push(warning) });
+    if (mode === "tampered") {
+      expect(result).toBeNull();
+      expect(warnings.length).toBeGreaterThan(0);
+      expect(repository.state.tips[resourceId]!.map(item => item.versionId)).toEqual(before);
+      return;
+    }
+    expect(warnings).toEqual([]);
+    expect(result?.metadata?.chatResolutionOrigin).toMatchObject({ versionId: latestTip.versionId });
+    expect(result?.parents).toEqual([...before].sort());
+    const manifest = parseChunkedChat(result!.content);
+    expect(manifest).toMatchObject({ continuationComplete: true, agentKvBlobCount: 2,
+      agentKvMissingCount: 0, chatCoreHash: portableChatCoreHash(latest), header: latest.header });
+    const staged = await stageChunkedChat(repository, manifest);
+    try {
+      expect(stagedRow(staged.database, latest.composerData.key)).toEqual(latest.composerData);
+      expect(stagedRow(staged.database, latest.bubbles[0]!.key)).toEqual(latest.bubbles[0]);
+      for (const blob of blobs) expect(stagedRow(staged.database, `agentKv:blob:${sha256(blob)}`)?.valueBase64).toBe(blob.toString("base64"));
+    } finally { await staged.dispose(); }
+    await repository.publish([result!], []);
+    expect(new EventReconciler().reconcile(await repository.listEvents(), repository.state, null).conflicts).toEqual([]);
+    expect(await prepareHistoricalChunkedContinuationRecovery(repository, resourceId, repository.state.tips[resourceId]![0]!, options)).toBeNull();
+  });
+
+  it("preserves deterministic SQL classes across duplicate roots and parent permutations", async () => {
+    const repository = await fixture();
+    const blob = Buffer.alloc(0);
+    const older = await publishChunkedGraph(repository, [blob], "older text source", "text");
+    const newer = await publishChunkedGraph(repository, [blob], "newer blob source", "blob");
+    const latest = legacyChat("latest retained", [sha256(blob)]);
+    const latestTip = await publish(repository, latest);
+    const firstTip = await historicalLatest(repository, latest, latestTip,
+      [older.tip.versionId, newer.tip.versionId, latestTip.versionId]);
+    const first = await prepareHistoricalChunkedContinuationRecovery(repository, resourceId, firstTip, options);
+    const secondTip = await historicalLatest(repository, latest, latestTip,
+      [latestTip.versionId, newer.tip.versionId, older.tip.versionId]);
+    const second = await prepareHistoricalChunkedContinuationRecovery(repository, resourceId, secondTip, options);
+    expect(second!.content.equals(first!.content)).toBe(true);
+    const staged = await stageChunkedChat(repository, parseChunkedChat(first!.content));
+    try { expect(stagedRow(staged.database, `agentKv:blob:${sha256(blob)}`)?.valueType).toBe("blob"); }
+    finally { await staged.dispose(); }
+  });
+
+  it("keeps the latest v2 SQL class when historical blobs have the same content hash", async () => {
+    const repository = await fixture();
+    const blob = Buffer.alloc(0);
+    await publishChunkedGraph(repository, [blob], "older blob source", "blob");
+    const latest: PortableChatSnapshotV2 = { ...legacyChat("latest text blob recipe", [sha256(blob)]), schemaVersion: 2,
+      agentKv: { blobs: [{ key: `agentKv:blob:${sha256(blob)}`, valueBase64: "", valueType: "text" }],
+        referencedIds: [sha256(blob)], missingIds: [] } };
+    await publish(repository, latest);
+    const result = await prepareChatConflictResolution(repository, await conflict(repository), options);
+    expect(result).not.toBeNull();
+    const staged = await stageChunkedChat(repository, parseChunkedChat(result!.content));
+    try { expect(stagedRow(staged.database, `agentKv:blob:${sha256(blob)}`)?.valueType).toBe("text"); }
+    finally { await staged.dispose(); }
+  });
+
+  it("rolls back a partially copied source when its exclusivity check fails", async () => {
+    const repository = await fixture();
+    const blobs = Array.from({ length: 128 }, (_, index) => Buffer.from(`opaque-${index}`));
+    await publishChunkedGraph(repository, blobs, "older source with required roots");
+    await publishChunkedGraph(repository, [], "newest source with no required root");
+    await publish(repository, legacyChat("latest requires the rolled-back source", [sha256(blobs[0]!)]));
+    const current = await conflict(repository);
+    const before = repository.state.tips[resourceId]!.map(item => item.versionId);
+    const warnings: string[] = [];
+    let checks = 0;
+    const result = await prepareChatConflictResolution(repository, current, { ...options,
+      beforeChunk: async () => { if (++checks === 4) throw new Error("Source copy lost exclusive access"); },
+      onWarning: warning => warnings.push(warning) });
+    expect(checks).toBeGreaterThanOrEqual(4);
+    expect(result).toBeNull();
+    expect(warnings.some(warning => warning.includes("Source copy lost exclusive access"))).toBe(true);
+    expect(repository.state.tips[resourceId]!.map(item => item.versionId)).toEqual(before);
+  });
+
+  it.each([undefined, -1, Number.NaN, 1.5, 128 * 1024 * 1024 + 1])(
+    "rejects an invalid historical declared size before reading its payload (%s)", async size => {
+    const repository = await fixture();
+    const latest = legacyChat("latest bounded core", []);
+    const latestTip = await publish(repository, latest);
+    const tip = { ...await historicalLatest(repository, latest, latestTip, [latestTip.versionId]) };
+    if (size === undefined) delete tip.payload;
+    else tip.payload = { ...tip.payload!, plainBytes: size };
+    const read = vi.spyOn(repository, "tryReadVersion");
+    expect(await prepareHistoricalChunkedContinuationRecovery(repository, resourceId, tip, options)).toBeNull();
+    expect(read).not.toHaveBeenCalled();
+  });
+
   it("publishes a complete novel union before considering latest fallback", async () => {
     const repository = await fixture();
     const first = chat("shared");
@@ -566,6 +722,38 @@ async function fixture() {
   roots.push(root);
   return SyncRepository.create(join(root, "repo"), join(root, "storage"),
     "sufficiently long conflict policy passphrase", 128 * 1024 * 1024, producer);
+}
+
+async function publishChunkedGraph(repository: SyncRepository, blobs: Buffer[], text: string, valueType: "text" | "blob" = "blob") {
+  const source = legacyChat(text, blobs.map(blob => sha256(blob)));
+  const database = new DatabaseSync(":memory:");
+  database.exec("CREATE TABLE cursorDiskKV(key TEXT PRIMARY KEY,value BLOB)");
+  let manifest;
+  try {
+    const insert = database.prepare("INSERT INTO cursorDiskKV VALUES (?,?)");
+    for (const row of [source.composerData, ...source.bubbles]) insert.run(row.key, Buffer.from(row.valueBase64, "base64").toString("utf8"));
+    for (const blob of blobs) insert.run(`agentKv:blob:${sha256(blob)}`, valueType === "text" ? blob.toString("utf8") : blob);
+    manifest = await captureChunkedChat(database, source.header, repository);
+  } finally { database.close(); }
+  const content = canonicalBytes(manifest);
+  const published = await repository.publish([{ resourceId, kind: "chat", content, semanticHash: sha256(content), parents: [],
+    metadata: chunkedChatMetadata(manifest) }], []);
+  new EventReconciler().reconcile(await repository.listEvents(), repository.state, null);
+  const tip = repository.state.tips[resourceId]!.find(item => item.eventHash === published.eventHash)!;
+  return { tip, manifest };
+}
+
+async function historicalLatest(repository: SyncRepository, latest: PortableChatSnapshot, latestTip: ResourceTip, parents: string[]) {
+  const content = canonicalBytes(latest);
+  const published = await repository.publish([{ resourceId, kind: "chat", content, semanticHash: sha256(content), parents,
+    metadata: { syncOrigin: "auto-merge", chatResolutionStrategy: "latest", chatSnapshotSchemaVersion: latest.schemaVersion,
+      chatCoreHash: portableChatCoreHash(latest), chatResolutionCoreHash: portableChatCoreHash(latest),
+      chatResolutionOrigin: { versionId: latestTip.versionId, eventHash: latestTip.eventHash,
+        lamport: latestTip.lamport, deviceId: latestTip.deviceId },
+      ...(latest.schemaVersion === 2 ? { agentKvBlobCount: latest.agentKv.blobs.length,
+        agentKvReferencedCount: latest.agentKv.referencedIds.length, agentKvMissingCount: latest.agentKv.missingIds.length } : {}) } }], []);
+  new EventReconciler().reconcile(await repository.listEvents(), repository.state, null);
+  return repository.state.tips[resourceId]!.find(item => item.eventHash === published.eventHash)!;
 }
 
 async function conflict(repository: SyncRepository): Promise<SyncConflict> {

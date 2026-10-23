@@ -362,7 +362,7 @@ export async function publishInBatches(
     const batchDeletions: ResourceDeletion[] = [];
     let estimatedBytes = 0;
     const admit = (item: ResourceSnapshot | ResourceDeletion): boolean => {
-      const cost = estimatedChangeRecordBytes(item);
+      const cost = estimatedChangeRecordBytes(repository, item);
       const count = batchSnapshots.length + batchDeletions.length;
       if (count > 0 && (count >= MAX_EVENT_CHANGES || estimatedBytes + cost > EVENT_MANIFEST_BYTE_BUDGET)) {
         return false;
@@ -573,14 +573,26 @@ function authenticatedLocalChatProjection(
  * envelope adds on top of these estimates.
  */
 function estimatedChangeRecordBytes(
+  repository: SyncRepository,
   item: ResourceSnapshot | ResourceDeletion,
 ): number {
-  return (
-    item.resourceId.length +
-    (item.parents?.reduce((total, parent) => total + parent.length + 4, 0) ?? 0) +
-    (item.metadata === undefined ? 0 : JSON.stringify(item.metadata).length) +
-    256
-  );
+  const change: ResourceChange = {
+    resourceId: item.resourceId,
+    kind: item.kind,
+    operation: item.content === undefined ? "delete" : "put",
+    parents: item.parents ?? (repository.state.tips[item.resourceId] ?? []).map(tip => tip.versionId),
+    semanticHash: item.semanticHash,
+  };
+  if (item.content !== undefined) {
+    change.payload = {
+      deviceId: repository.state.device.deviceId,
+      objectId: "0".repeat(64),
+      compressedBytes: repository.maxPayloadBytes + 1024 * 1024,
+      plainBytes: item.content.byteLength,
+    };
+  }
+  if (item.metadata !== undefined) change.metadata = item.metadata;
+  return Buffer.byteLength(JSON.stringify(change), "utf8") + 1;
 }
 
 const EVENT_MANIFEST_BYTE_BUDGET = 4 * 1024 * 1024;

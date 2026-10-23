@@ -1,4 +1,5 @@
 import type { OfflineApplyDiagnostics } from "./helper/diagnostics";
+import type { RuntimeCursorSchemaReport, StoredRuntimeCursorSchemaReport } from "./monitor/runtimeSchema";
 
 export type JsonPrimitive = string | number | boolean | null;
 export type JsonValue = JsonPrimitive | JsonValue[] | { [key: string]: JsonValue };
@@ -453,6 +454,7 @@ export interface DiagnosticConfiguration {
 }
 
 export interface DiagnosticSnapshot {
+  runtimeCursorSchema?: { currentSession: RuntimeCursorSchemaReport; previousHelper: StoredRuntimeCursorSchemaReport | null };
   generatedAt: string;
   compatibility: CompatibilityReport;
   configured: boolean;

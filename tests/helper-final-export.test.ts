@@ -88,6 +88,122 @@ describe("the helper's portable SSH settings export", () => {
 });
 
 describe("the helper's bounded final chat export", () => {
+  it("retains the backup and pending page when Cursor reopens after SQL commit but before acknowledgement", async () => {
+    const fixture = await createFixture();
+    const key = "aicontext.personalContext";
+    const resourceId = `cursor-user-rules/${key}`;
+    fixture.database.prepare("INSERT INTO ItemTable VALUES(?,?)").run(key, "local before apply");
+    fixture.database.close();
+    const content = Buffer.from("incoming committed value");
+    await fixture.repository.publish([{ resourceId, kind: "cursor-user-rules", content, semanticHash: sha256(content),
+      metadata: { key, valueType: "text", registeredUserTarget: false } }], []);
+    const reconciled = new EventReconciler().reconcile(await fixture.repository.listEvents(), fixture.repository.state, null);
+    const change = helperChange(reconciled.projections[0]!.tip, resourceId);
+    fixture.repository.state.projections[resourceId] = { resourceId, kind: "cursor-user-rules",
+      semanticHash: sha256(Buffer.from("local before apply")), versionId: null };
+    fixture.repository.state.pendingDatabaseChanges = [{ resourceId, kind: change.kind,
+      eventHash: change.eventHash, changeIndex: change.changeIndex }];
+    await fixture.repository.saveState();
+    await fixture.repository.writeAck();
+    const pendingBefore = structuredClone(fixture.repository.state.pendingDatabaseChanges);
+    const projectionBefore = structuredClone(fixture.repository.state.projections[resourceId]);
+    const ackPath = join(fixture.request.repositoryRoot, "devices", fixture.repository.state.device.deviceId, "acks.json");
+    const ackBefore = await readFile(ackPath);
+    const exported = { verifiedApplyVersionIds: [`${change.eventHash}#${change.changeIndex}`],
+      protectedLocalResourceIds: [], incompleteKinds: [], warnings: [], notices: [] };
+    const collected: Parameters<typeof helperMainTesting.applyVerifiedPage>[5] = {
+      backupPath: null, backups: [], applied: [], skipped: [], warnings: [],
+    };
+    const session: Parameters<typeof helperMainTesting.applyVerifiedPage>[6] = { verifiedBackupPath: null };
+    const saveState = vi.spyOn(fixture.repository, "saveState");
+    const writeAck = vi.spyOn(fixture.repository, "writeAck");
+    let cursorReopened = false;
+    const exec = Object.getOwnPropertyDescriptor(DatabaseSync.prototype, "exec")!.value as DatabaseSync["exec"];
+    const sql = vi.spyOn(DatabaseSync.prototype, "exec").mockImplementation(function(this: DatabaseSync, statement: string) {
+      exec.call(this, statement);
+      if (statement === "COMMIT" && this.prepare("SELECT value FROM ItemTable WHERE key=?").get(key)?.value === content.toString()) {
+        cursorReopened = true;
+      }
+    });
+    const reopened = new CursorReopenedError("Cursor reopened immediately after SQL commit");
+    try {
+      await expect(helperMainTesting.applyVerifiedPage(fixture.request, fixture.repository, reconciled.projections, exported,
+        [change], collected, session, () => {}, async () => { if (cursorReopened) throw reopened; }, () => []))
+        .rejects.toBe(reopened);
+    } finally { sql.mockRestore(); }
+    expect(cursorReopened).toBe(true);
+    expect(fixture.repository.state.pendingDatabaseChanges).toEqual(pendingBefore);
+    expect(fixture.repository.state.projections[resourceId]).toEqual(projectionBefore);
+    expect(saveState).not.toHaveBeenCalled();
+    expect(writeAck).not.toHaveBeenCalled();
+    expect(await readFile(ackPath)).toEqual(ackBefore);
+    const backup = new DatabaseSync(session.verifiedBackupPath!, { readOnly: true });
+    try { expect(backup.prepare("SELECT value FROM ItemTable WHERE key=?").get(key)?.value).toBe("local before apply"); }
+    finally { backup.close(); }
+    const actual = new DatabaseSync(fixture.request.paths.globalDatabase, { readOnly: true });
+    try { expect(actual.prepare("SELECT value FROM ItemTable WHERE key=?").get(key)?.value).toBe("incoming committed value"); }
+    finally { actual.close(); }
+    const durable = await SyncRepository.open(fixture.request.repositoryRoot, fixture.request.storageRoot, PASSPHRASE, MAX_PAYLOAD_BYTES,
+      { extensionVersion: fixture.request.extensionVersion, cursorVersion: fixture.request.expectedCursorVersion,
+        vscodeVersion: fixture.request.expectedVscodeVersion });
+    expect(durable.state.pendingDatabaseChanges).toEqual(pendingBefore);
+    expect(durable.state.projections[resourceId]).toEqual(projectionBefore);
+    expect(helperMainTesting.shutdownApplyCandidates(durable, reconciled.projections)).toHaveLength(1);
+    const retry = await helperMainTesting.applyVerifiedPage(fixture.request, fixture.repository, reconciled.projections, exported,
+      [change], collected, session, () => {}, async () => {}, () => []);
+    expect(retry.applied).toEqual([resourceId]);
+    expect(fixture.repository.state.pendingDatabaseChanges).toEqual([]);
+    expect(fixture.repository.state.projections[resourceId]?.versionId).toBe(`${change.eventHash}#${change.changeIndex}`);
+  });
+
+  it("persists a genuine global SQL failure without repeatedly offering its unapplied tip", async () => {
+    const fixture = await createFixture();
+    fixture.database.exec("DROP TABLE composerHeaders; CREATE TABLE composerHeaders(" +
+      "composerId TEXT PRIMARY KEY,workspaceId TEXT,createdAt INTEGER,lastUpdatedAt INTEGER,isArchived INTEGER," +
+      "isSubagent INTEGER,recency INTEGER,checkpointAt INTEGER,value TEXT,futureRequired TEXT NOT NULL)");
+    fixture.database.close();
+    const id = composerId(904);
+    const chat = portableChatV2(id, "valid incoming source", 2, "preserved remote message");
+    const content = canonicalBytes(chat);
+    const key = "aicontext.personalContext";
+    const rules = Buffer.from("healthy sibling");
+    await fixture.repository.publish([
+      { resourceId: `chat/${id}`, kind: "chat", content, semanticHash: sha256(content), metadata: {
+        composerId: id, workspaceId: null, lastUpdatedAt: 2, bubbleCount: 1, chatSnapshotSchemaVersion: 2,
+        chatCoreHash: portableChatCoreHash(chat), agentKvBlobCount: 0, agentKvReferencedCount: 0, agentKvMissingCount: 0,
+      } },
+      { resourceId: `cursor-user-rules/${key}`, kind: "cursor-user-rules", content: rules,
+        semanticHash: sha256(rules), metadata: { key, valueType: "text", registeredUserTarget: false } },
+    ], []);
+    const reconciled = new EventReconciler().reconcile(await fixture.repository.listEvents(), fixture.repository.state, null);
+    fixture.repository.state.pendingDatabaseChanges = reconciled.projections.map(({ resourceId, tip }) => ({
+      resourceId, kind: tip.kind, eventHash: tip.eventHash, changeIndex: tip.changeIndex,
+    }));
+    const changes = helperMainTesting.shutdownApplyCandidates(fixture.repository, reconciled.projections);
+    const preparation = await prepareChanges(fixture.repository, changes);
+    expect(preparation.failureByResourceId).toEqual({});
+    const result = await applyGlobalDatabaseChanges(fixture.request, preparation.prepared);
+    expect(result.applied).toEqual([`cursor-user-rules/${key}`]);
+    expect(result.failureByResourceId[`chat/${id}`]).toContain("composerHeaders.futureRequired");
+    markAppliedProjections(fixture.repository, changes, result.applied, new Set(result.retainedLocal),
+      result.retainedLocalHashes, result.localChatCoreHashes, result.failureByResourceId);
+    await fixture.repository.saveState();
+    const reopened = await SyncRepository.open(fixture.request.repositoryRoot, fixture.request.storageRoot, PASSPHRASE, MAX_PAYLOAD_BYTES,
+      { extensionVersion: fixture.request.extensionVersion, cursorVersion: fixture.request.expectedCursorVersion,
+        vscodeVersion: fixture.request.expectedVscodeVersion });
+    const after = new EventReconciler().reconcile(await reopened.listEvents(), reopened.state, null);
+    expect(reopened.state.pendingDatabaseChanges).toHaveLength(1);
+    expect(reopened.state.pendingDatabaseChanges[0]?.resourceId).toBe(`chat/${id}`);
+    expect(reopened.state.pendingDatabaseChanges[0]?.blockedReason).toContain(`${APPLY_FAILURE_BLOCK_PREFIX}: NOT NULL constraint failed`);
+    expect(helperMainTesting.shutdownApplyCandidates(reopened, after.projections)).toEqual([]);
+    expect(reopened.state.projections[`chat/${id}`]).toBeUndefined();
+    const actual = new DatabaseSync(fixture.request.paths.globalDatabase, { readOnly: true });
+    try {
+      expect(actual.prepare("SELECT count(*) AS n FROM cursorDiskKV").get()!.n).toBe(0);
+      expect(actual.prepare("SELECT value FROM ItemTable WHERE key=?").get(key)?.value).toBe("healthy sibling");
+    } finally { actual.close(); }
+  });
+
   it.each(["missing", "tampered"])("isolates a %s chunk and keeps a healthy sibling ready", async reason => {
     const f = await createFixture(); const id = composerId(903);
     f.database.prepare("INSERT INTO cursorDiskKV VALUES(?,?)").run(`composerData:${id}`, '{"fullConversationHeadersOnly":[]}');

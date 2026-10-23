@@ -154,6 +154,106 @@ describe("a cycle that throws", () => {
   });
 });
 
+describe("requests arriving as a drain finishes", () => {
+  it("starts a request queued between the final maintenance check and drain cleanup", async () => {
+    const bench = harness();
+    const first = bench.queue.request(true, "files");
+    let late: Promise<void> | undefined;
+    void first.then(() => queueMicrotask(() => { late = bench.queue.request(true, "chat"); }));
+    const drained = bench.queue.settled();
+    bench.finish();
+    await first;
+    await flush();
+    expect(bench.cycles).toEqual([{ manual: true, scope: "files" }, { manual: true, scope: "chat" }]);
+    expect(await settledState(late!)).toBe("pending");
+    expect(await settledState(drained)).toBe("pending");
+    bench.finish();
+    await late;
+    await drained;
+    expect(bench.queue.draining).toBe(false);
+  });
+
+  it("coalesces automatic notifications in that gap without duplicating their waiter", async () => {
+    const bench = harness();
+    const first = bench.queue.request(false, "files");
+    let late: Promise<void>[] = [];
+    void first.then(() => queueMicrotask(() => {
+      late = Array.from({ length: 1_000 }, (_, index) => bench.queue.requestAutomatic(index % 2 === 0 ? "files" : "chat"));
+    }));
+    bench.finish();
+    await first;
+    await flush();
+    expect(new Set(late).size).toBe(1);
+    expect(bench.cycles).toEqual([{ manual: false, scope: "files" }, { manual: false, scope: "all" }]);
+    bench.finish();
+    await Promise.all(late);
+    await bench.queue.settled();
+    expect(bench.queue.draining).toBe(false);
+  });
+
+  it("does not retry scopes whose callers were rejected when a later request arrives in failure cleanup", async () => {
+    const bench = harness();
+    const failing = bench.queue.request(true, "files");
+    const behind = bench.queue.request(true, "chat");
+    let later: Promise<void> | undefined;
+    void failing.catch(() => { later = bench.queue.request(false, "remote"); });
+    bench.finish(new Error("failed original cycle"));
+    await expect(failing).rejects.toThrow("failed original cycle");
+    await expect(behind).rejects.toThrow("before this request ran");
+    await flush();
+    expect(bench.cycles).toEqual([{ manual: true, scope: "files" }, { manual: false, scope: "remote" }]);
+    bench.finish();
+    await later;
+    await bench.queue.settled();
+    expect(bench.queue.draining).toBe(false);
+  });
+
+  it("clears failed maintenance scopes and preserves its error as the rejected caller's cause", async () => {
+    const scopes: SyncScope[] = [];
+    let failMaintenance: (error: unknown) => void = () => {};
+    let maintenanceRuns = 0;
+    const queue = new SyncCycleQueue({
+      runCycle: async (_manual, scope) => { scopes.push(scope); },
+      runMaintenance: () => ++maintenanceRuns === 1 ? new Promise<void>((_resolve, reject) => { failMaintenance = reject; }) : Promise.resolve(),
+      onAutomaticFailure: () => {},
+    });
+    await queue.request(true, "files");
+    const behind = queue.request(true, "chat");
+    const reason = new Error("maintenance failed");
+    failMaintenance(reason);
+    await expect(behind).rejects.toMatchObject({ cause: reason });
+    await flush();
+    expect(scopes).toEqual(["files"]);
+    expect(queue.draining).toBe(false);
+    await queue.request(false, "remote");
+    await queue.settled();
+    expect(scopes).toEqual(["files", "remote"]);
+  });
+
+  it("finishes requests accepted before close and refuses new requests after close in the cleanup gap", async () => {
+    const bench = harness();
+    const first = bench.queue.request(false, "files");
+    let accepted: Promise<void> | undefined;
+    let refused: Promise<void> | undefined;
+    void first.then(() => queueMicrotask(() => {
+      accepted = bench.queue.request(true, "chat");
+      bench.queue.close();
+      refused = bench.queue.requestAutomatic("remote");
+    }));
+    const drained = bench.queue.settled();
+    bench.finish();
+    await first;
+    await flush();
+    expect(bench.cycles).toEqual([{ manual: false, scope: "files" }, { manual: true, scope: "chat" }]);
+    expect(await settledState(refused!)).toBe("resolved");
+    expect(await settledState(drained)).toBe("pending");
+    bench.finish();
+    await accepted;
+    await drained;
+    expect(bench.queue.draining).toBe(false);
+  });
+});
+
 describe("periodic polling", () => {
   it("drops covered ticks but coalesces one disjoint follow-up", async () => {
     const bench = harness();

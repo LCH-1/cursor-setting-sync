@@ -15,7 +15,7 @@ import {
 import { verifyPortableChatContinuationClosure } from "./continuationClosure";
 import { parsePortableChatSnapshot, portableChatCoreHash, type PortableChatSnapshot } from "./stateVscdb";
 import { chatHeaderTitle } from "./title";
-import { assertChunkedChatMetadata, captureChunkedChat, CHUNKED_CHAT_MAX_BYTES, chunkedChatMetadata, parseChunkedChat, stageChunkedChat } from "./chunked";
+import { assertChunkedChatMetadata, captureChunkedChat, CHUNKED_CHAT_MAX_BYTES, CHUNKED_CHAT_MAX_ROWS, chunkedChatMetadata, parseChunkedChat, stageChunkedChat, type StagedChunkedChat } from "./chunked";
 import { chatCompatibilityFieldObserver, requiresCrossVersionInspection, type ChatCompatibilityTarget } from "./dataCompatibility";
 
 const MAX_RESOLUTION_SOURCES = 16;
@@ -227,6 +227,7 @@ export async function prepareHistoricalChunkedContinuationRecovery(
   if (!options.offline || effectiveSyncOrigin(tip.metadata) !== "auto-merge" ||
       tip.metadata?.chatResolutionStrategy !== "latest" || tip.metadata.chatSnapshotSchemaVersion === 3 ||
       !options.tipsAllowed([tip])) return null;
+  if (!declaredInputsFit([tip.payload?.plainBytes], repository.maxPayloadBytes, MAX_HELPER_SINGLE_CHAT_BYTES)) return null;
   const data = await repository.tryReadVersion(tip.versionId);
   if (data?.content === null || data?.content === undefined || data.change.resourceId !== resourceId ||
       data.change.kind !== "chat" || data.change.operation !== "put" ||
@@ -281,48 +282,76 @@ async function prepareMixedChunkedResolution(
       await options.beforeChunk?.(); return repository.readObject(reference);
     },
   };
+  const failures: string[] = [];
+  const rememberFailure = (error: unknown) => failures.push(`Chat ${resourceId} could not preserve a chunked continuation: ${error instanceof Error ? error.message : String(error)}; its original versions remain available.`);
+  const orderedSources = [...new Map(sources.map(source => [source.tip.versionId, source])).values()]
+    .sort((left, right) => compareOrdering(left.origin, right.origin) || compareTips(left.tip, right.tip));
   let remainingSourceBytes = CHUNKED_CHAT_MAX_BYTES;
-  for (const source of sources) {
-    try {
-      if (!declaredInputsFit([source.data.change.payload?.plainBytes], repository.maxPayloadBytes, MAX_HELPER_SINGLE_CHAT_BYTES)) {
-        throw new Error("Chat source manifest exceeds its bounded work limit.");
-      }
-      const data = await repository.tryReadVersion(source.tip.versionId);
-      if (data?.content === null || data?.content === undefined || sha256(data.content) !== source.tip.semanticHash ||
-          data.content.byteLength !== source.data.change.payload?.plainBytes) throw new Error("Chat source authentication failed.");
-      const manifest = parseChunkedChat(data.content);
-      const sourceBytes = manifest.parts.reduce((sum, part) => sum + part.payload.plainBytes, 0);
-      if (sourceBytes > remainingSourceBytes) throw new Error("Chat continuation sources exceed the aggregate work limit.");
-      remainingSourceBytes -= sourceBytes;
-      if (`chat/${manifest.composerId}` !== resourceId) throw new Error("Chat source has a different composer.");
-      assertChunkedChatMetadata(manifest, source.data.change.metadata);
-      const sourceObserver = observerFor(source);
-      const staged = await stageChunkedChat(store, manifest, sourceObserver?.onField);
+  let combined: StagedChunkedChat | undefined;
+  let combinedRows = 0;
+  try {
+    for (const source of orderedSources) {
+      let staged: StagedChunkedChat | undefined;
       try {
+        if (!declaredInputsFit([source.data.change.payload?.plainBytes], repository.maxPayloadBytes, MAX_HELPER_SINGLE_CHAT_BYTES)) {
+          throw new Error("Chat source manifest exceeds its bounded work limit.");
+        }
+        const data = await repository.tryReadVersion(source.tip.versionId);
+        if (data?.content === null || data?.content === undefined || sha256(data.content) !== source.tip.semanticHash ||
+            data.content.byteLength !== source.data.change.payload?.plainBytes) throw new Error("Chat source authentication failed.");
+        const manifest = parseChunkedChat(data.content);
+        const sourceBytes = manifest.parts.reduce((sum, part) => sum + part.payload.plainBytes, 0);
+        if (sourceBytes > remainingSourceBytes) throw new Error("Chat continuation sources exceed the aggregate work limit.");
+        remainingSourceBytes -= sourceBytes;
+        if (`chat/${manifest.composerId}` !== resourceId) throw new Error("Chat source has a different composer.");
+        assertChunkedChatMetadata(manifest, source.data.change.metadata);
+        const sourceObserver = observerFor(source);
+        staged = await stageChunkedChat(store, manifest, sourceObserver?.onField);
         if (sourceObserver?.reason()) throw new Error(sourceObserver.reason()!);
-        const snapshot = latest.snapshot;
-        const insert = staged.database.prepare("INSERT OR REPLACE INTO kv(key,value,valueType,kind) VALUES(?,?,?,?)");
-        staged.database.exec("BEGIN; DELETE FROM kv WHERE kind='core'");
-        for (const row of [snapshot.composerData, ...snapshot.bubbles]) {
-          insert.run(row.key, Buffer.from(row.valueBase64, "base64"), row.valueType ?? "text", "core");
+        if (combined === undefined) {
+          combined = staged; staged = undefined;
+          combinedRows = manifest.agentKvBlobCount;
+          continue;
         }
-        if (snapshot.schemaVersion === 2) for (const row of snapshot.agentKv.blobs) {
-          insert.run(row.key, Buffer.from(row.valueBase64, "base64"), row.valueType ?? "text", "agent-kv");
-        }
-        staged.database.exec("COMMIT; CREATE TEMP VIEW cursorDiskKV AS SELECT key, CASE WHEN valueType='text' THEN CAST(value AS TEXT) WHEN valueType='null' THEN NULL ELSE value END AS value FROM kv");
-        const latestObserver = observerFor(latest);
-        const complete = await captureChunkedChat(staged.database, snapshot.header, store, latestObserver?.onField);
-        if (!complete.continuationComplete || complete.agentKvMissingCount !== 0 || latestObserver?.reason() ||
-            complete.chatCoreHash !== portableChatCoreHash(snapshot)) throw new Error("Latest chat continuation could not be verified.");
-        const content = canonicalBytes(complete);
-        return exactResolutionSnapshot(resourceId, tips, content,
-          { ...chatMetadataForExactSnapshot(latest.tip.metadata, snapshot), ...chunkedChatMetadata(complete) },
-          complete.chatCoreHash, latest.tip.metadata, latest.origin, "latest", false);
-      } finally { await staged.dispose(); }
-    } catch (error) {
-      options.onWarning?.(`Chat ${resourceId} could not preserve a chunked continuation: ${error instanceof Error ? error.message : String(error)}; its original versions remain available.`);
+        const insert = combined.database.prepare("INSERT OR IGNORE INTO kv(key,value,valueType,kind) VALUES(?,?,?,'agent-kv')");
+        combined.database.exec("BEGIN");
+        let nextRows = combinedRows;
+        try {
+          let copied = 0;
+          for (const row of staged.database.prepare("SELECT key,value,valueType FROM kv WHERE kind='agent-kv' ORDER BY key").iterate()) {
+            nextRows += Number(insert.run(row.key!, row.value!, row.valueType!).changes);
+            if (nextRows > CHUNKED_CHAT_MAX_ROWS) throw new Error("Chat continuation union exceeds its bounded row limit.");
+            if (++copied % 128 === 0) await options.beforeChunk?.();
+          }
+          combined.database.exec("COMMIT");
+          combinedRows = nextRows;
+        } catch (error) { combined.database.exec("ROLLBACK"); throw error; }
+      } catch (error) { rememberFailure(error); }
+      finally { await staged?.dispose(); }
     }
-  }
+    if (combined !== undefined) {
+      const snapshot = latest.snapshot;
+      const insert = combined.database.prepare("INSERT OR REPLACE INTO kv(key,value,valueType,kind) VALUES(?,?,?,?)");
+      combined.database.exec("BEGIN; DELETE FROM kv WHERE kind='core'");
+      for (const row of [snapshot.composerData, ...snapshot.bubbles]) {
+        insert.run(row.key, Buffer.from(row.valueBase64, "base64"), row.valueType ?? "text", "core");
+      }
+      if (snapshot.schemaVersion === 2) for (const row of snapshot.agentKv.blobs) {
+        insert.run(row.key, Buffer.from(row.valueBase64, "base64"), row.valueType ?? "text", "agent-kv");
+      }
+      combined.database.exec("COMMIT; CREATE TEMP VIEW cursorDiskKV AS SELECT key, CASE WHEN valueType='text' THEN CAST(value AS TEXT) WHEN valueType='null' THEN NULL ELSE value END AS value FROM kv");
+      const latestObserver = observerFor(latest);
+      const complete = await captureChunkedChat(combined.database, snapshot.header, store, latestObserver?.onField);
+      if (!complete.continuationComplete || complete.agentKvMissingCount !== 0 || latestObserver?.reason() ||
+          complete.chatCoreHash !== portableChatCoreHash(snapshot)) throw new Error("Latest chat continuation could not be verified.");
+      const content = canonicalBytes(complete);
+      return exactResolutionSnapshot(resourceId, tips, content,
+        { ...chatMetadataForExactSnapshot(latest.tip.metadata, snapshot), ...chunkedChatMetadata(complete) },
+        complete.chatCoreHash, latest.tip.metadata, latest.origin, "latest", false);
+    }
+  } catch (error) { rememberFailure(error); }
+  finally { await combined?.dispose(); }
+  for (const warning of new Set(failures)) options.onWarning?.(warning);
   return null;
 }
 

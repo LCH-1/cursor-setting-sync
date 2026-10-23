@@ -1,4 +1,5 @@
 import { compareCodeUnits, isCanonicalBase64Text, sha256 } from "../protocol/canonical";
+import { runtimeCursorSchemaMonitor } from "../monitor/runtimeSchema";
 
 export const AGENT_KV_BLOB_PREFIX = "agentKv:blob:";
 
@@ -1075,6 +1076,7 @@ function walkSchemaMessage(
   scanProtobufMessage(bytes, (fieldNumber, wireType, payload, value) => {
     context.onField?.(schemaName, fieldNumber, wireType, payload, value);
     const rule = schema.fields[fieldNumber];
+    runtimeCursorSchemaMonitor.observe(schemaName, fieldNumber, wireType, rule === undefined ? "unknown-field" : acceptsWire(rule, wireType) ? "supported" : "wrong-wire");
     if (rule === undefined) {
       context.schemaUnsupported = true;
       return true;
@@ -1231,6 +1233,8 @@ function parseSelectedImageWithData(
   let data: Uint8Array | undefined;
   scanProtobufMessage(payload, (fieldNumber, wireType, fieldPayload) => {
     context.onField?.("selected-image-with-data", fieldNumber, wireType, fieldPayload);
+    runtimeCursorSchemaMonitor.observe("selected-image-with-data", fieldNumber, wireType,
+      fieldNumber !== 1 && fieldNumber !== 2 ? "unknown-field" : wireType === WIRE_LENGTH_DELIMITED ? "supported" : "wrong-wire");
     if (
       (fieldNumber !== 1 && fieldNumber !== 2) ||
       wireType !== WIRE_LENGTH_DELIMITED ||

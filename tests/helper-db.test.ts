@@ -75,6 +75,42 @@ afterEach(async () => {
 });
 
 describeWithBackup("offline database helper", () => {
+  it("reports an ordinary SQL failure without losing a healthy sibling or partial chat writes", async () => {
+    const fixture = await createFixture();
+    const setup = new DatabaseSync(fixture.databasePath);
+    setup.exec("DROP TABLE composerHeaders; CREATE TABLE composerHeaders(" +
+      "composerId TEXT PRIMARY KEY,workspaceId TEXT,createdAt INTEGER,lastUpdatedAt INTEGER,isArchived INTEGER," +
+      "isSubagent INTEGER,recency INTEGER,checkpointAt INTEGER,value TEXT,futureRequired TEXT NOT NULL)");
+    setup.close();
+    const composerId = "15151515-1515-4515-8515-151515151516";
+    const snapshot = repairSnapshot(composerId,
+      '{"fullConversationHeadersOnly":[{"bubbleId":"active"}]}', "valid source",
+      [{ id: "active", value: { text: "unapplied source" } }]);
+    const result = await applyGlobalDatabaseChanges(fixture.request,
+      [ordinaryChatChange(snapshot), userRulesChange("text", Buffer.from("healthy sibling"))]);
+    expect(result.applied).toEqual([`cursor-user-rules/${USER_RULES_KEY}`]);
+    expect(result.failureByResourceId[`chat/${composerId}`]).toContain("NOT NULL constraint failed: composerHeaders.futureRequired");
+    expect(readItem(fixture.databasePath, USER_RULES_KEY)).toBe("healthy sibling");
+    const database = new DatabaseSync(fixture.databasePath, { readOnly: true });
+    try {
+      expect(readKv(database, `composerData:${composerId}`)).toBeUndefined();
+      expect(readKv(database, `bubbleId:${composerId}:active`)).toBeUndefined();
+      expect(database.prepare("SELECT count(*) AS n FROM composerHeaders").get()!.n).toBe(0);
+      expect(database.prepare("PRAGMA quick_check").get()!.quick_check).toBe("ok");
+    } finally { database.close(); }
+  });
+
+  it("keeps an explicit tombstone policy skip separate from an apply failure", async () => {
+    const fixture = await createFixture();
+    const result = await applyGlobalDatabaseChanges(fixture.request, [{ change: {
+      eventHash: "a".repeat(64), changeIndex: 0, resourceId: "chat/15151515-1515-4515-8515-151515151516",
+      kind: "chat", operation: "delete", semanticHash: "tombstone",
+    } }]);
+    expect(result.applied).toEqual([]);
+    expect(result.skipped).toEqual(["chat/15151515-1515-4515-8515-151515151516: tombstone retained without hard delete"]);
+    expect(result.failureByResourceId).toEqual({});
+  });
+
   it("preserves the local core when a missing0 backup declares messages absent from its payload", async () => {
     const fixture = await createFixture();
     const composerId = "15151515-1515-4515-8515-151515151515";
@@ -2300,6 +2336,7 @@ describeWithBackup("offline database helper", () => {
 
     expect(result.applied).toEqual([`cursor-user-rules/${USER_RULES_KEY}`]);
     expect(result.skipped.join("\n")).toContain(`chat/${composerId}:`);
+    expect(result.failureByResourceId[`chat/${composerId}`]).toBeTruthy();
     expect(readItem(fixture.databasePath, USER_RULES_KEY)).toBe("kept");
   });
 
@@ -3250,6 +3287,7 @@ describeWithBackup("offline database helper", () => {
     ]);
     expect(result.applied).toEqual([]);
     expect(result.skipped.join(" ")).toContain("injected agentKv failure");
+    expect(result.failureByResourceId[`chat/${composerId}`]).toContain("injected agentKv failure");
     const database = new DatabaseSync(fixture.databasePath, { readOnly: true });
     try {
       expect(

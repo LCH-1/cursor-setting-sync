@@ -1,0 +1,52 @@
+name: Verify Extension
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: verify-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: Verify full source, helper E2E and VSIX
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      CI: "true"
+      REQUIRE_SQLITE_BACKUP: "1"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - name: Check every source and test file
+        run: |
+          node node_modules/typescript/bin/tsc --noEmit
+          node node_modules/eslint/bin/eslint.js src tests
+      - name: Build and smoke all three bundles
+        run: |
+          node esbuild.mjs
+          node scripts/smoke-bundle.cjs
+      - name: Run all tests including isolated shutdown E2E
+        run: node node_modules/vitest/vitest.mjs run --dir tests --maxWorkers 2 --reporter=default --reporter=json --outputFile=tmp/verification-tests.json
+      - name: Package and verify the tested bundles
+        run: node scripts/package-verified.cjs
+      - name: Preserve verification evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: cursor-setting-sync-verification
+          path: |
+            tmp/verification-tests.json
+            tmp/verification-artifact/*
+          if-no-files-found: error
+          retention-days: 14

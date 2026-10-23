@@ -2750,12 +2750,29 @@ async function captureChat(
       database.exec("COMMIT");
       return { kind: "incomplete" };
     }
+    const bubbleCountProbeLimit = chunkStore === undefined
+      ? MAX_CHAT_CORE_METADATA_ROWS
+      : CHUNKED_CHAT_MAX_ROWS;
     const boundedBubbleCount = currentBubbleCount(
       statements.bubbleCount,
       header.composerId,
       onBubbleCountProbe,
-      chunkStore === undefined ? MAX_CHAT_CORE_METADATA_ROWS : CHUNKED_CHAT_MAX_ROWS,
+      bubbleCountProbeLimit,
     );
+    // Cursor prunes bodies per computer; a smaller local copy must never
+    // replace the fuller published core, including during chunked recapture.
+    // The probe's limit + 1 is only a lower bound, not an exact row count.
+    const knownCount = projection?.sourceBubbleCount;
+    if (
+      projection?.kind === "chat" &&
+      typeof knownCount === "number" &&
+      boundedBubbleCount <= bubbleCountProbeLimit &&
+      boundedBubbleCount < knownCount
+    ) {
+      resolveInitialGraphPriority(agentKvBudget, resourceId);
+      database.exec("COMMIT");
+      return { kind: "pruned", had: knownCount, has: boundedBubbleCount };
+    }
     const captureChunks = async (): Promise<ChatCapture> => {
       const manifest = await captureChunkedChat(database, header, chunkStore!);
       resolveInitialGraphPriority(agentKvBudget, resourceId);
@@ -2822,26 +2839,6 @@ async function captureChat(
       resolveInitialGraphPriority(agentKvBudget, resourceId);
       database.exec("COMMIT");
       return { kind: "unchanged" };
-    }
-    // A conversation that has LOST messages since this device last published
-    // it is not a change to propagate.
-    //
-    // Cursor prunes conversation bodies on its own schedule, per computer.
-    // Publishing the pruned capture made this device's housekeeping the shared
-    // truth and emptied the other computer's copy of a conversation it still
-    // held in full. Messages are immutable and append-only - Cursor offers no
-    // way to delete one - so a shrink is never the user's doing, and the
-    // richer version already in the repository is the one worth keeping.
-    // Holding back also leaves that version available to be written back here.
-    const knownCount = projection?.sourceBubbleCount;
-    if (
-      projection?.kind === "chat" &&
-      typeof knownCount === "number" &&
-      (liveBubbleCount ?? 0) < knownCount
-    ) {
-      resolveInitialGraphPriority(agentKvBudget, resourceId);
-      database.exec("COMMIT");
-      return { kind: "pruned", had: knownCount, has: liveBubbleCount ?? 0 };
     }
     let coreByteLengthForGraphBudget = 0;
     if (maxPayloadBytes !== null) {

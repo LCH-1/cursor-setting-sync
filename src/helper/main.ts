@@ -22,6 +22,7 @@ import {
 import { GLOBAL_DATABASE_KINDS } from "../types";
 import { crossVersionChatBlockReason, chatCompatibilityFieldObserver, requiresCrossVersionInspection, isVersionCompatibilityBlock, chatCompatibilityTargetFingerprint, type ChatCompatibilityTarget } from "../chat/dataCompatibility";
 import { inspectInstalledCursorDataSchema } from "../platform/cursorDataSchema";
+import { runtimeCursorSchemaMonitor } from "../monitor/runtimeSchema";
 import { effectiveTipProducer as chatDataProducer } from "../sync/versionPolicy";
 import type {
   LocalProjection,
@@ -962,6 +963,9 @@ async function applyVerifiedPage(
     ...globalFailureByResourceId,
     ...nonGlobalResult.failureByResourceId,
   };
+  // A reopened editor can overwrite a committed page from its cached state.
+  // Preserve the queue until a closed-editor run can verify it again.
+  await ensureExclusiveAccess();
   markAppliedProjections(
     repository,
     eligible,
@@ -2611,6 +2615,7 @@ function validCheckpointMarkerProvenance(tip: ResourceTip): boolean {
 
 /** Narrow seams for authenticated helper/final-export regressions. */
 export const __testing = Object.freeze({
+  applyVerifiedPage,
   boundedHelperTargetPage,
   drainBoundedApplyPages,
   exportFinalChanges,
@@ -2995,7 +3000,10 @@ async function writeResult(
 ): Promise<void> {
   await writeJsonAtomic(
     join(request.storageRoot, `helper-result-${request.requestId}.json`),
-    result,
+    { ...result, runtimeCursorSchema: runtimeCursorSchemaMonitor.report({
+      cursorVersion: request.expectedCursorVersion, extensionVersion: request.extensionVersion,
+      ...(request.cursorDataSchema === undefined ? {} : { cursorDataSchema: request.cursorDataSchema }),
+    }) },
   );
 }
 

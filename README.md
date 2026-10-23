@@ -288,6 +288,14 @@ the job. The job summary and `cursor-schema-reports` artifact contain details;
 downloads themselves and user chat data are not uploaded. GitHub Actions failure
 notifications follow the repository/account's notification settings.
 
+During routine chat validation, the extension also observes actual protobuf fields.
+**Show Diagnostics** includes `runtimeCursorSchema` for the current session and the
+previous shutdown helper, reporting parser support, differences from the installed
+descriptors, and sampling limits. These observations stay local and contain field
+numbers, wire types, and product versions without conversation content, values, or
+paths. They are a bounded sample rather than a full database audit. Newly observed
+fields still require compatibility checks and regression coverage before support.
+
 Run `node scripts/cursor-schema-watch.mjs` on Linux with `unsquashfs`, or inspect an
 existing installation on any platform:
 

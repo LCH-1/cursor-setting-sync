@@ -258,6 +258,55 @@ describe("shutdown export publish guards", () => {
     });
   });
 
+  it("splits non-ASCII metadata by its UTF-8 event bytes", async () => {
+    await withRepository(16 * 1024 * 1024, async repository => {
+      const wide = "한".repeat(1024 * 1024);
+      const snapshots = Array.from({ length: 3 }, (_unused, index) => ({
+        ...snapshot(`workspace-storage/작업-${index}`, "workspace-storage", "x"),
+        metadata: { relativePath: `작업-${index}/state.vscdb`, padding: wide },
+      }));
+      await expect(repository.publish(snapshots, [])).rejects.toThrow("Event envelope exceeds");
+      const published = await publishInBatches(repository, snapshots, []);
+      expect(published.size).toBe(3);
+      const events = await repository.listEvents();
+      expect(events.every(event => event.manifest.changes.length === 1)).toBe(true);
+      expect(publishedResourceIds(events)).toEqual(snapshots.map(item => item.resourceId));
+    });
+  });
+
+  it("keeps an oversized single metadata record rejected without advancing the event stream", async () => {
+    await withRepository(16 * 1024 * 1024, async repository => {
+      const tooWide = { ...snapshot("workspace-storage/large-metadata", "workspace-storage", "x"),
+        metadata: { padding: "한".repeat(3 * 1024 * 1024) } };
+      const nextSequence = repository.state.nextSequence;
+      const ownStreamHead = repository.state.ownStreamHead;
+      await expect(publishInBatches(repository, [tooWide], [])).rejects.toThrow("Event envelope exceeds");
+      expect(await repository.listEvents()).toEqual([]);
+      expect(repository.state.nextSequence).toBe(nextSequence);
+      expect(repository.state.ownStreamHead).toBe(ownStreamHead);
+      await publishInBatches(repository, [snapshot("settings/default/editor.fontSize", "settings", "14")], []);
+      expect(publishedResourceIds(await repository.listEvents())).toEqual(["settings/default/editor.fontSize"]);
+    });
+  });
+
+  it("counts payload references rather than the separately stored payload contents", async () => {
+    await withRepository(4 * 1024 * 1024, async repository => {
+      const snapshots = Array.from({ length: 4 }, (_unused, index) => {
+        const content = Buffer.alloc(2 * 1024 * 1024, index);
+        return { resourceId: `workspace-storage/payload-${index}`, kind: "workspace-storage" as const,
+          content, semanticHash: sha256(content) };
+      });
+      const published = await publishInBatches(repository, snapshots, []);
+      expect(published.size).toBe(1);
+      const events = await repository.listEvents();
+      expect(events[0]!.manifest.changes).toHaveLength(4);
+      for (const change of events[0]!.manifest.changes) {
+        const expected = snapshots.find(item => item.resourceId === change.resourceId)!.content;
+        expect((await repository.readObject(change.payload!)).equals(expected)).toBe(true);
+      }
+    });
+  });
+
   it("splits an export larger than MAX_EVENT_CHANGES across events", async () => {
     await withRepository(1024 * 1024, async (repository) => {
       const snapshots = [

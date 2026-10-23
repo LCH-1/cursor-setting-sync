@@ -12,6 +12,8 @@ on:
       - "src/monitor/**"
       - "src/chat/agentKv.ts"
       - "tests/cursor-schema-watch.test.ts"
+      - "tests/runtime-cursor-schema.test.ts"
+      - "tests/runtime-schema-diagnostics.test.ts"
   pull_request:
     paths:
       - ".github/workflows/cursor-schema-watch.yml"
@@ -19,6 +21,8 @@ on:
       - "src/monitor/**"
       - "src/chat/agentKv.ts"
       - "tests/cursor-schema-watch.test.ts"
+      - "tests/runtime-cursor-schema.test.ts"
+      - "tests/runtime-schema-diagnostics.test.ts"
 
 permissions:
   contents: read
@@ -44,7 +48,7 @@ jobs:
       - name: Verify schema inspector regression tests
         run: |
           npm run check
-          npx vitest run --dir tests tests/cursor-schema-watch.test.ts tests/agent-kv.test.ts tests/compatibility.test.ts tests/chat-continuation-closure.test.ts
+          node node_modules/vitest/vitest.mjs run --dir tests tests/cursor-schema-watch.test.ts tests/agent-kv.test.ts tests/compatibility.test.ts tests/chat-continuation-closure.test.ts tests/runtime-cursor-schema.test.ts tests/runtime-schema-diagnostics.test.ts
       - name: Install archive inspection tool
         run: sudo apt-get update && sudo apt-get install -y squashfs-tools
       - name: Inspect official releases without running Cursor
