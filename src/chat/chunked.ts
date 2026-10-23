@@ -20,6 +20,7 @@ const HASH = /^[a-f0-9]{64}$/;
 
 export interface ChatChunkStore {
   hasCurrentCompleteChunkedChat?(resourceId: string, versionId: string | null): boolean;
+  hasCurrentIncompleteChat?(resourceId: string): boolean;
   writeChatChunk(content: Buffer): Promise<ObjectReference>;
   readObject(reference: ObjectReference): Promise<Buffer>;
   readonly maxPayloadBytes: number;

@@ -139,7 +139,7 @@ async function verifiedFinalGuardCount(f: Awaited<ReturnType<typeof fixture>>, c
 }
 
 describe("chunked exact-core observations", () => {
-  it("republishes a complete local graph when an incoming incomplete tip has the same legacy core", async () => {
+  it.each([false, true])("republishes a complete local graph when an incoming incomplete tip has the same legacy core (forced: %s)", async forced => {
     const f = await fixture();
     const database = new DatabaseSync(f.request.paths.globalDatabase, { readOnly: true });
     let legacyContent: Buffer;
@@ -162,9 +162,16 @@ describe("chunked exact-core observations", () => {
       agentKvBlobCount: 0, agentKvMissingCount: 1, continuationComplete: false };
     const partialContent = canonicalBytes(incomplete);
     await peer.publish([{ ...f.baseline, content: partialContent, semanticHash: sha256(partialContent), metadata: chunkedChatMetadata(incomplete) }], []);
+    f.repository.invalidateSharedGraphObservation();
     new EventReconciler().reconcile(await f.repository.listEvents(), f.repository.state, null);
     expect(f.repository.state.projections[RESOURCE]).toEqual(legacyProjection);
-    const recovered = await forcedAdapter(f).scan(f.repository.state.projections);
+    expect(f.repository.hasCurrentIncompleteChat(RESOURCE)).toBe(true);
+    expect(legacyProjection!.sourceBubbleCount).toBeGreaterThan(MAX_CHAT_CORE_METADATA_ROWS);
+    const adapter = forced ? forcedAdapter(f) : new StateVscdbChatAdapter(f.request.paths,
+      { offline: true, periodicDeepVerification: false });
+    adapter.setMaxPayloadBytes(MAX_PAYLOAD_BYTES);
+    adapter.setChatChunkStore(f.repository);
+    const recovered = await adapter.scan(f.repository.state.projections);
     expect(recovered.warnings).toEqual([]);
     expect(recovered.snapshots).toHaveLength(1);
     expect(parseChunkedChat(recovered.snapshots[0]!.content).continuationComplete).toBe(true);
@@ -173,7 +180,7 @@ describe("chunked exact-core observations", () => {
     await f.repository.publish(recovered.snapshots, []);
     new EventReconciler().reconcile(await f.repository.listEvents(), f.repository.state, null);
     await acknowledgeObservedLocalChats(f.repository, recovered.snapshots);
-    expect((await forcedAdapter(f).scan(f.repository.state.projections)).snapshots).toEqual([]);
+    expect((await adapter.scan(f.repository.state.projections)).snapshots).toEqual([]);
   }, 20_000);
 
   it.each([false, true])("preserves an authenticated full source through final export and restores the incoming full graph (byte-chunked: %s)", async largeValues => {

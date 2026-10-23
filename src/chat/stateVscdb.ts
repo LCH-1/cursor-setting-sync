@@ -1445,6 +1445,11 @@ export class StateVscdbChatAdapter implements ResourceAdapter {
         const exactCoreVerificationRequired =
           settlement === undefined &&
           (this.forcedCoreVerificationResourceIds.has(resourceId) ||
+            (this.options.offline === true && this.chunkStore !== undefined && !acknowledgedPendingSnapshots.has(resourceId) &&
+              projection?.kind === "chat" && typeof projection.sourceBubbleCount === "number" &&
+              projection.sourceBubbleCount > MAX_CHAT_CORE_METADATA_ROWS &&
+              this.chunkStore.hasCurrentIncompleteChat?.(resourceId) === true &&
+              this.chunkStore.hasCurrentCompleteChunkedChat?.(resourceId, projection.versionId) !== true) ||
             (projection?.requiresAgentKvRecapture === true && !acknowledgedPendingSnapshots.has(resourceId)));
         if (
           settlement !== undefined &&
