@@ -54,6 +54,8 @@ jobs:
       - name: Install archive inspection tool
         run: sudo apt-get update && sudo apt-get install -y squashfs-tools
       - name: Inspect official releases without running Cursor
+        id: inspect_releases
+        continue-on-error: ${{ github.event_name == 'schedule' }}
         run: node scripts/cursor-schema-watch.mjs --track stable --track latest
       - name: Preserve actionable inspection reports
         if: always()
@@ -67,3 +69,11 @@ jobs:
             tmp/cursor-schema-watch/latest/*.md
           if-no-files-found: warn
           retention-days: 30
+      - name: Record scheduled inspection failure
+        if: ${{ always() && github.event_name == 'schedule' && steps.inspect_releases.outcome == 'failure' }}
+        run: |
+          echo "::warning title=Scheduled Cursor schema watch failed::Check the failed step log and cursor-schema-reports artifact when available."
+          {
+            echo "### Scheduled Cursor schema watch failed"
+            echo "Review the failed step and the cursor-schema-reports artifact when available."
+          } >> "$GITHUB_STEP_SUMMARY"
