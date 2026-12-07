@@ -16,7 +16,8 @@ const context = await esbuild.context({
   format: "cjs",
   target: "node20",
   outdir: "dist",
-  external: ["vscode"],
+  // TypeScript probes this optional debug dependency; keep it out of the package.
+  external: ["vscode", "source-map-support"],
   // Prefer each dependency's ESM build. jsonc-parser's "main" is a UMD wrapper
   // that does runtime require("./impl/format") against paths that do not exist
   // inside the bundle, which crashes the whole extension at load; its "module"

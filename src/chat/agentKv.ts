@@ -799,6 +799,15 @@ const conversationStateFields: { [fieldNumber: number]: SchemaFieldRule } = {
   // Cursor 3.25 voice-call flags are booleans, not continuation blob edges.
   46: varintField(),
   47: varintField(),
+  // Cursor 3.32–3.33 stores run and thread metadata inline.
+  49: lengthField(),
+  50: lengthField(),
+  51: varintField(),
+  52: lengthField(),
+  53: lengthField(undefined, { repeated: true }),
+  54: lengthField(undefined, { repeated: true }),
+  55: varintField(),
+  56: varintField(),
 };
 
 const selectedContextFields = opaqueLengthFields([
@@ -818,6 +827,8 @@ selectedContextFields[20] = lengthField(message("selected-git-pr-diff"), {
 selectedContextFields[21] = lengthField(message("selected-pull-request"), {
   repeated: true,
 });
+selectedContextFields[35] = lengthField(undefined, { repeated: true });
+selectedContextFields[36] = lengthField(undefined, { repeated: true });
 
 const toolCallFields = opaqueOneofLengthFields(
   [
@@ -825,7 +836,7 @@ const toolCallFields = opaqueOneofLengthFields(
     23, 24, 25, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41,
     42, 43, 44, 45, 46, 48, 49, 50, 51, 52, 53, 55, 56, 58, 61, 62, 63,
     64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78,
-    79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91,
+    79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 93, 94, 95, 1000,
   ],
   "tool",
 );
@@ -861,6 +872,7 @@ export const AGENT_KV_SCHEMAS: Readonly<Record<AgentKvSchemaName, AgentKvSchema>
       8: lengthField(),
       9: lengthField(),
       10: lengthField(),
+      11: lengthField(),
     },
   },
   "conversation-turn": {
@@ -886,6 +898,10 @@ export const AGENT_KV_SCHEMAS: Readonly<Record<AgentKvSchemaName, AgentKvSchema>
       13: varintField(true),
       14: varintField(),
       15: varintField(true),
+      16: varintField(true),
+      17: lengthField(),
+      18: lengthField(),
+      19: varintField(true),
     },
   },
   "shell-turn": {
@@ -934,6 +950,9 @@ export const AGENT_KV_SCHEMAS: Readonly<Record<AgentKvSchemaName, AgentKvSchema>
       35: varintField(),
       36: varintField(),
       37: lengthField(),
+      38: lengthField(),
+      39: lengthField(),
+      40: varintField(),
     },
   },
   "selected-context": { fields: selectedContextFields },

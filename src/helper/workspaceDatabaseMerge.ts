@@ -32,6 +32,9 @@ const DEFAULT_LIMITS: WorkspaceDatabaseLimits = {
 const MIN_SQLITE_INTEGER = -(2n ** 63n);
 const MAX_SQLITE_INTEGER = 2n ** 63n - 1n;
 
+// Cursor rebuilds this cache from the live sessions of this machine's SSH hosts.
+const LOCAL_WORKSPACE_TABLES = new Set(["remoteAgentHeaders"]);
+
 const TABLE_DESCRIPTORS = [
   {
     name: "ItemTable",
@@ -751,7 +754,9 @@ function captureFromOpenDatabase(
     )
     .all()
     .map((row) => String(row.name));
-  const ignoredTables = actualNames.filter((name) => !knownNames.has(name));
+  const ignoredTables = actualNames.filter(
+    (name) => !knownNames.has(name) && !LOCAL_WORKSPACE_TABLES.has(name),
+  );
   if (ignoredTables.length > 0) {
     warnings.push(
       `Ignored ${ignoredTables.length} unknown workspace database table(s).`,

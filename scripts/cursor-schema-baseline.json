@@ -337,6 +337,65 @@
         "no": 47,
         "opt": true,
         "T": 8
+      },
+      {
+        "kind": "scalar",
+        "name": "user_time_zone",
+        "no": 49,
+        "opt": true,
+        "T": 9
+      },
+      {
+        "kind": "scalar",
+        "name": "project_coordinator_system_section",
+        "no": 50,
+        "opt": true,
+        "T": 9
+      },
+      {
+        "kind": "scalar",
+        "name": "project_coordinator_system_section_communication_rules",
+        "no": 51,
+        "opt": true,
+        "T": 8
+      },
+      {
+        "kind": "message",
+        "name": "last_run",
+        "no": 52,
+        "opt": true,
+        "T": "agent.v1.TurnRunRecord"
+      },
+      {
+        "K": 9,
+        "kind": "map",
+        "name": "thread_summaries",
+        "no": 53,
+        "V": {
+          "kind": "message",
+          "T": "agent.v1.ThreadSummary"
+        }
+      },
+      {
+        "kind": "message",
+        "name": "recent_thread_replies",
+        "no": 54,
+        "repeated": true,
+        "T": "agent.v1.ThreadReply"
+      },
+      {
+        "kind": "scalar",
+        "name": "turns_cleared",
+        "no": 55,
+        "opt": true,
+        "T": 8
+      },
+      {
+        "kind": "scalar",
+        "name": "project_prompt_turn_count",
+        "no": 56,
+        "opt": true,
+        "T": 13
       }
     ],
     "agent.v1.FileStateStructure": [
@@ -420,6 +479,13 @@
         "no": 10,
         "opt": true,
         "T": "agent.v1.TargetMachine"
+      },
+      {
+        "kind": "message",
+        "name": "attached_video_unavailable",
+        "no": 11,
+        "opt": true,
+        "T": "agent.v1.AttachedVideoUnavailable"
       }
     ],
     "agent.v1.ConversationTurnStructure": [
@@ -539,6 +605,34 @@
         "kind": "scalar",
         "name": "app_secrets_request_step_indices",
         "no": 15,
+        "repeated": true,
+        "T": 13
+      },
+      {
+        "kind": "scalar",
+        "name": "preference_change_step_indices",
+        "no": 16,
+        "repeated": true,
+        "T": 13
+      },
+      {
+        "kind": "message",
+        "name": "run",
+        "no": 17,
+        "opt": true,
+        "T": "agent.v1.TurnRunRecord"
+      },
+      {
+        "kind": "scalar",
+        "name": "thread_id",
+        "no": 18,
+        "opt": true,
+        "T": 9
+      },
+      {
+        "kind": "scalar",
+        "name": "unfolded_step_indices",
+        "no": 19,
         "repeated": true,
         "T": 13
       }
@@ -798,6 +892,27 @@
         "no": 37,
         "opt": true,
         "T": 9
+      },
+      {
+        "kind": "scalar",
+        "name": "sender_time_zone",
+        "no": 38,
+        "opt": true,
+        "T": 9
+      },
+      {
+        "kind": "scalar",
+        "name": "reply_quote",
+        "no": 39,
+        "opt": true,
+        "T": 9
+      },
+      {
+        "kind": "scalar",
+        "name": "system_written_kickoff",
+        "no": 40,
+        "opt": true,
+        "T": 8
       }
     ],
     "agent.v1.SelectedContext": [
@@ -996,6 +1111,20 @@
         "no": 34,
         "opt": true,
         "T": "agent.v1.SelectedAgenticGitAction"
+      },
+      {
+        "kind": "message",
+        "name": "selected_repositories",
+        "no": 35,
+        "repeated": true,
+        "T": "agent.v1.SelectedRepository"
+      },
+      {
+        "kind": "message",
+        "name": "selected_environments",
+        "no": 36,
+        "repeated": true,
+        "T": "agent.v1.SelectedEnvironment"
       }
     ],
     "agent.v1.SelectedImage": [
@@ -1583,55 +1712,6 @@
       },
       {
         "kind": "message",
-        "name": "pi_read_tool_call",
-        "no": 61,
-        "oneof": "tool",
-        "T": "agent.v1.PiReadToolCall"
-      },
-      {
-        "kind": "message",
-        "name": "pi_bash_tool_call",
-        "no": 62,
-        "oneof": "tool",
-        "T": "agent.v1.PiBashToolCall"
-      },
-      {
-        "kind": "message",
-        "name": "pi_edit_tool_call",
-        "no": 63,
-        "oneof": "tool",
-        "T": "agent.v1.PiEditToolCall"
-      },
-      {
-        "kind": "message",
-        "name": "pi_write_tool_call",
-        "no": 64,
-        "oneof": "tool",
-        "T": "agent.v1.PiWriteToolCall"
-      },
-      {
-        "kind": "message",
-        "name": "pi_grep_tool_call",
-        "no": 65,
-        "oneof": "tool",
-        "T": "agent.v1.PiGrepToolCall"
-      },
-      {
-        "kind": "message",
-        "name": "pi_find_tool_call",
-        "no": 66,
-        "oneof": "tool",
-        "T": "agent.v1.PiFindToolCall"
-      },
-      {
-        "kind": "message",
-        "name": "pi_ls_tool_call",
-        "no": 67,
-        "oneof": "tool",
-        "T": "agent.v1.PiLsToolCall"
-      },
-      {
-        "kind": "message",
         "name": "connect_scm_tool_call",
         "no": 68,
         "oneof": "tool",
@@ -1783,6 +1863,34 @@
         "no": 91,
         "oneof": "tool",
         "T": "agent.v1.UpdateTrackedTaskTagsToolCall"
+      },
+      {
+        "kind": "message",
+        "name": "stop_project_updates_tool_call",
+        "no": 93,
+        "oneof": "tool",
+        "T": "agent.v1.StopProjectUpdatesToolCall"
+      },
+      {
+        "kind": "message",
+        "name": "start_project_updates_tool_call",
+        "no": 94,
+        "oneof": "tool",
+        "T": "agent.v1.StartProjectUpdatesToolCall"
+      },
+      {
+        "kind": "message",
+        "name": "manage_access_tool_call",
+        "no": 95,
+        "oneof": "tool",
+        "T": "agent.v1.ManageAccessToolCall"
+      },
+      {
+        "kind": "message",
+        "name": "execute_tool_call",
+        "no": 1000,
+        "oneof": "tool",
+        "T": "agent.v1.ExecuteToolCall"
       }
     ],
     "agent.v1.ReadToolCall": [
@@ -2036,8 +2144,8 @@
       }
     ]
   },
-  "cursorVersion": "3.27.12",
-  "vscodeVersion": "1.128.0",
-  "commit": "df132ffba90dfc15a12e6b8f020ba4e5d026c4b0",
-  "observedAt": "2026-10-23T12:30:23.497Z"
+  "cursorVersion": "3.33.23",
+  "vscodeVersion": "1.147.0",
+  "commit": "2e11a4762cfadb754c867325465bb36973a214e0",
+  "observedAt": "2026-12-07T02:41:24.839Z"
 }

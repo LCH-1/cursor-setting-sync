@@ -46,6 +46,8 @@ describe("portable workspace database snapshots", () => {
     insert.run("i-integer", 9_007_199_254_740_993n);
     insert.run("r-real", 1.25);
     database.exec("CREATE TABLE futureState (id TEXT PRIMARY KEY, value BLOB)");
+    database.exec("CREATE TABLE remoteAgentHeaders (sessionId TEXT PRIMARY KEY, hostKey TEXT, updatedAtMs INTEGER, value TEXT)");
+    database.prepare("INSERT INTO remoteAgentHeaders VALUES (?, ?, ?, ?)").run("session", "local-host", 1, "local cache");
 
     let captured;
     try {
@@ -59,6 +61,7 @@ describe("portable workspace database snapshots", () => {
     expect(captured.warnings).toEqual([
       "Ignored 1 unknown workspace database table(s).",
     ]);
+    expect(captured.snapshot.tables.map((table) => table.name)).not.toContain("remoteAgentHeaders");
     expect(
       captured.snapshot.tables[0]?.rows.map((row) => row.key),
     ).toEqual(["a-blob", "i-integer", "n-null", "r-real", "z-text"]);

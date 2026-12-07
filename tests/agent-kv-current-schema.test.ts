@@ -5,11 +5,11 @@ import { CURSOR_MESSAGE_NAMES } from "../src/chat/cursorMessageNames";
 import { findCursorSchemaGaps, validateCursorSnapshot, type CursorField, type CursorSchemaSnapshot } from "../src/monitor/cursorSchema";
 import { sha256 } from "../src/protocol/canonical";
 
-type Schema = "conversation-state" | "agent-turn" | "user-message" | "tool-call" | "truncated-tool-call";
+type Schema = "conversation-state" | "agent-turn" | "user-message" | "tool-call" | "truncated-tool-call" | "selected-context" | "subagent-state";
 interface Case { schema: Schema; descriptor: CursorField }
 
 // These are the exact public descriptors observed in official stable 3.27.6 and latest 3.27.12.
-const fields: Record<Schema, CursorField[]> = {
+const fields: Partial<Record<Schema, CursorField[]>> = {
   "conversation-state": [
     { no: 40, name: "turn_telemetry", kind: "message", T: "agent.v1.TurnTelemetryState", opt: true },
     { no: 42, name: "mentioned_agent_ids", kind: "scalar", T: 9, repeated: true },
@@ -123,7 +123,7 @@ describe("official Cursor 3.27 continuation fields", () => {
     expect(AGENT_KV_SCHEMAS[schema].fields[descriptor.no]?.repeated).toBe(true);
   });
 
-  it.each(fields["tool-call"])("applies oneof replacement for current tool field $no", async descriptor => {
+  it.each(fields["tool-call"]!)("applies oneof replacement for current tool field $no", async descriptor => {
     const f = fixture();
     const obsolete = "ab".repeat(32);
     const current = bytes(descriptor.no, bytes(1, bytes(1, Buffer.from(obsolete))));
@@ -141,6 +141,73 @@ describe("official Cursor 3.27 continuation fields", () => {
     const result = await f.walk(f.wrap("tool-call", bytes(field, bytes(1, Buffer.alloc(0)))));
     expect(result.complete).toBe(true);
     expect(result.limitReasons).toEqual([]);
+  });
+});
+
+// Public descriptors from the official 3.33.23 release.
+const newFields: Partial<Record<Schema, CursorField[]>> = {
+  "agent-turn": [
+    {kind: "scalar", name: "preference_change_step_indices", no: 16, repeated: true, T: 13},
+    {kind: "message", name: "run", no: 17, opt: true, T: "agent.v1.TurnRunRecord"},
+    {kind: "scalar", name: "thread_id", no: 18, opt: true, T: 9},
+    {kind: "scalar", name: "unfolded_step_indices", no: 19, repeated: true, T: 13},
+  ],
+  "conversation-state": [
+    {kind: "scalar", name: "user_time_zone", no: 49, opt: true, T: 9},
+    {kind: "scalar", name: "project_coordinator_system_section", no: 50, opt: true, T: 9},
+    {kind: "scalar", name: "project_coordinator_system_section_communication_rules", no: 51, opt: true, T: 8},
+    {kind: "message", name: "last_run", no: 52, opt: true, T: "agent.v1.TurnRunRecord"},
+    {K: 9, kind: "map", name: "thread_summaries", no: 53, V: {kind: "message", T: "agent.v1.ThreadSummary"}},
+    {kind: "message", name: "recent_thread_replies", no: 54, repeated: true, T: "agent.v1.ThreadReply"},
+    {kind: "scalar", name: "turns_cleared", no: 55, opt: true, T: 8},
+    {kind: "scalar", name: "project_prompt_turn_count", no: 56, opt: true, T: 13},
+  ],
+  "selected-context": [
+    {kind: "message", name: "selected_repositories", no: 35, repeated: true, T: "agent.v1.SelectedRepository"},
+    {kind: "message", name: "selected_environments", no: 36, repeated: true, T: "agent.v1.SelectedEnvironment"},
+  ],
+  "subagent-state": [
+    {kind: "message", name: "attached_video_unavailable", no: 11, opt: true, T: "agent.v1.AttachedVideoUnavailable"},
+  ],
+  "tool-call": [
+    {kind: "message", name: "stop_project_updates_tool_call", no: 93, oneof: "tool", T: "agent.v1.StopProjectUpdatesToolCall"},
+    {kind: "message", name: "start_project_updates_tool_call", no: 94, oneof: "tool", T: "agent.v1.StartProjectUpdatesToolCall"},
+    {kind: "message", name: "manage_access_tool_call", no: 95, oneof: "tool", T: "agent.v1.ManageAccessToolCall"},
+    {kind: "message", name: "execute_tool_call", no: 1000, oneof: "tool", T: "agent.v1.ExecuteToolCall"},
+  ],
+  "user-message": [
+    {kind: "scalar", name: "sender_time_zone", no: 38, opt: true, T: 9},
+    {kind: "scalar", name: "reply_quote", no: 39, opt: true, T: 9},
+    {kind: "scalar", name: "system_written_kickoff", no: 40, opt: true, T: 8},
+  ],
+};
+const newCases: Case[] = (Object.entries(newFields) as [Schema, CursorField[]][]).flatMap(([schema, descriptors]) => descriptors.map(descriptor => ({ schema, descriptor })));
+
+describe("Cursor 3.32 and 3.33 continuation metadata", () => {
+  it.each(newCases)("preserves $schema#$descriptor.no without introducing blob edges", async ({ schema, descriptor }) => {
+    const f = fixture();
+    const leaf = f.add(Buffer.from("existing authenticated continuation"));
+    const field = descriptor.kind === "map"
+      ? bytes(descriptor.no, Buffer.concat([bytes(1, Buffer.from("thread")), bytes(2, bytes(3, Buffer.alloc(32, 97)))]))
+      : valueField(descriptor);
+    const result = await f.walk(concatRoot(f.wrap(schema, field), leaf));
+    expect(result.complete).toBe(true);
+    expect(result.blobs.map(blob => blob.id)).toContain(leaf);
+    expect(result.missing).toEqual([]);
+    const wrongWire = isLength(descriptor) || descriptor.kind === "map" ? numeric(descriptor.no, 1) : Buffer.concat([varint(descriptor.no * 8 + 5), Buffer.alloc(4)]);
+    const malformed = await f.walk(f.wrap(schema, wrongWire));
+    expect(malformed.complete).toBe(false);
+  });
+
+  it.each([16, 19])("accepts packed and unpacked turn indices for field %i", async field => {
+    const f = fixture();
+    const root = f.wrap("agent-turn", Buffer.concat([numeric(field, 1), bytes(field, Buffer.from([2, 3]))]));
+    expect((await f.walk(root)).complete).toBe(true);
+  });
+
+  it.each([61, 62, 63, 64, 65, 66, 67])("retains historical ToolCall #%i", async field => {
+    const f = fixture();
+    expect((await f.walk(f.wrap("tool-call", bytes(field, Buffer.alloc(0))))).complete).toBe(true);
   });
 });
 
@@ -223,10 +290,11 @@ function fixture() {
   const rows = new Map<string, Buffer>();
   const add = (value: Buffer): string => { const id = sha256(value); rows.set(`${AGENT_KV_BLOB_PREFIX}${id}`, value); return id; };
   const wrap = (schema: Schema, input: Buffer): string => {
-    let value = input;
+    if (schema === "subagent-state") return `~${bytes(16, Buffer.concat([bytes(1, Buffer.from("agent")), bytes(2, input)])).toString("base64")}`;
+    let value = schema === "selected-context" ? bytes(3, input) : input;
     if (schema === "truncated-tool-call") value = bytes(34, value);
     if (schema === "tool-call" || schema === "truncated-tool-call") value = bytes(2, Buffer.from(add(bytes(2, value)), "hex"));
-    else if (schema === "user-message") value = bytes(1, Buffer.from(add(value), "hex"));
+    else if (schema === "user-message" || schema === "selected-context") value = bytes(1, Buffer.from(add(value), "hex"));
     if (schema !== "conversation-state") value = bytes(8, Buffer.from(add(bytes(1, value)), "hex"));
     return `~${value.toString("base64")}`;
   };
